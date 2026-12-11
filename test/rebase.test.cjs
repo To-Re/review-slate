@@ -465,12 +465,22 @@ test('编辑器入口：点击对比起点切换基点、来源分支排前、�
   assert.equal(app.service.view.session.base, f.oldBase, 'undo returned to the base before this switch'); assert.match(infos.at(-1)[0], /已切回原基点/);
   answer = undefined;
   // A branch switch in the terminal leaves the hidden tree stale; the graph entry reads the current branch's CR.
+  await commands.get('codeReview.open')(node()); await app.whenIdle(); assert.equal(app.selected.session.id, f.session.id);
   f.git('switch', '-qc', 'later', f.newBase);
   const later = new ReviewService(await GitRepository.open(f.root), f.storage); await later.choose(f.oldBase, '指定提交');
   assert.equal(app.service.view.session.id, f.session.id, 'the tree has not refreshed');
+  await commands.get('codeReview.rebaseFromCommit')(graph, { id: f.oldBase }); await app.whenIdle();
+  assert.match(infos.at(-1)[0], /相同/); assert.equal(app.service.view.session.id, later.view.session.id);
+  assert.equal(app.selected, undefined, 'the file selected in the other CR is cleared');
   await commands.get('codeReview.rebaseFromCommit')(graph, { id: f.newBase }); await app.whenIdle();
   assert.equal(app.service.view.session.id, later.view.session.id); assert.equal(app.service.view.session.base, f.newBase);
   assert.equal((await f.service.state.active(f.session.branch)).base, f.oldBase, 'the CR of the branch left behind is unchanged');
+  // A read that fails before finding the new branch's CR reports that failure, not the CR of the branch left behind.
+  f.git('switch', '-qc', 'no-review'); const sync = app.service.comments.sync;
+  app.service.comments.sync = async () => { throw new Error('模拟评论读取失败'); };
+  try { await commands.get('codeReview.rebaseFromCommit')(graph, { id: f.oldBase }); await app.whenIdle(); }
+  finally { app.service.comments.sync = sync; }
+  assert.match(errors.at(-1), /模拟评论读取失败/); assert.equal((await later.state.active(later.view.session.branch)).base, f.newBase);
   f.git('switch', '-q', 'feature');
   // A commit the branch does not contain asks first: cancel, use the common ancestor, or keep the commit.
   f.git('switch', '-q', 'main'); await f.write('src/later.txt', 'later\n'); f.git('add', '-A'); f.git('commit', '-qm', 'more upstream');
@@ -479,6 +489,11 @@ test('编辑器入口：点击对比起点切换基点、来源分支排前、�
   assert.equal(app.service.view.session.id, f.session.id); assert.equal(app.service.view.session.base, f.oldBase, 'cancel changes nothing');
   assert.match(warnings.at(-1)[0], /不在当前分支的历史中/); assert.equal(warnings.at(-1)[1].modal, true);
   assert.deepEqual(warnings.at(-1)[2], ['改用共同祖先 ' + f.newBase.slice(0, 8), '仍以此提交为基点']);
+  // Without a common ancestor only the commit itself is offered.
+  const orphan = f.git('commit-tree', 'HEAD^{tree}', '-m', 'unrelated history');
+  await commands.get('codeReview.rebaseFromCommit')(graph, { id: orphan }); await app.whenIdle();
+  assert.match(warnings.at(-1)[0], /无法确认所选提交 \w{8} 与当前分支的关系/); assert.match(warnings.at(-1)[1].detail, /共同祖先/);
+  assert.deepEqual(warnings.at(-1)[2], ['仍以此提交为基点']); assert.equal(app.service.view.session.base, f.oldBase);
   warn = actions => actions[0];
   await commands.get('codeReview.rebaseFromCommit')(graph, { id: ahead }); await app.whenIdle();
   assert.equal(app.service.view.session.base, f.newBase); assert.equal(app.service.view.session.label, 'Git 图形选中提交与 HEAD 的共同祖先');

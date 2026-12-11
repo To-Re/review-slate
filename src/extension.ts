@@ -618,7 +618,16 @@ export class ReviewExtension implements vscode.Disposable {
     // The tree is often hidden while the Git graph is in use, so its view may predate a branch switch: read
     // the current branch's CR now. A CR whose old base cannot be read, e.g. over the size limit, can still be moved.
     try { if (current) await service.refresh(); else await service.start(this.context.globalState.get<LegacyComparison>('comparison:' + hash(selected.root))); }
-    catch (error) { if (!service.view.session) throw error; }
+    catch (error) {
+      // A failed read may keep the CR of the branch left behind; continue only with the current branch's CR.
+      const branch = await service.repo.branch().catch(() => undefined);
+      if (!branch || service.view.session?.branch?.key !== branch.key) throw error;
+    } finally {
+      // As after a tree refresh, a file selected in another CR or under another base no longer applies.
+      if (service === this.service && (this.selected?.session.id !== service.view.session?.id || this.selected?.session.base !== service.view.session?.base)) {
+        this.selected = undefined; this.anchor = undefined;
+      }
+    }
     const session = service.view.session;
     if (!session) throw new Error('该仓库当前分支还没有 CR，请先新建审阅');
     let base = await selected.resolve(commit), label = 'Git 图形选中的提交';
@@ -626,11 +635,13 @@ export class ReviewExtension implements vscode.Disposable {
     await vscode.commands.executeCommand('codeReview.files.focus');
     if (base !== session.base) {
       // The graph also lists upstream commits the branch does not contain yet; their changes would show reversed.
-      const fork = await selected.forkPoint(base).catch(() => undefined);
+      let fork: string | undefined, reason = '';
+      try { fork = await selected.forkPoint(base); } catch (error) { reason = messageOf(error).slice(0, 300); }
       if (fork !== base) {
-        const keep = '仍以此提交为基点', useFork = fork ? '改用共同祖先 ' + fork.slice(0, 8) : undefined;
-        const choice = await vscode.window.showWarningMessage('所选提交 ' + base.slice(0, 8) + ' 不在当前分支的历史中', {
-          modal: true, detail: '以它为基点时，它包含而当前分支没有的改动会以反向改动出现在 Diff 中。分支还没有 rebase 到它时，通常应使用它与当前 HEAD 的共同祖先。'
+        const keep = '仍以此提交为基点', useFork = fork ? '改用共同祖先 ' + fork.slice(0, 8) : undefined, reversed = '以它为基点时，它包含而当前分支没有的改动会以反向改动出现在 Diff 中。';
+        const choice = await vscode.window.showWarningMessage(fork ? '所选提交 ' + base.slice(0, 8) + ' 不在当前分支的历史中' : '无法确认所选提交 ' + base.slice(0, 8) + ' 与当前分支的关系', {
+          modal: true, detail: fork ? reversed + '分支还没有 rebase 到它时，通常应使用它与当前 HEAD 的共同祖先。'
+            : '没有取得它与当前 HEAD 的共同祖先，两者的历史可能不相交：' + reason + '\n' + reversed
         }, ...(useFork ? [useFork] : []), keep);
         if (useFork && fork && choice === useFork) { base = fork; label = 'Git 图形选中提交与 HEAD 的共同祖先'; }
         else if (choice !== keep) return;
