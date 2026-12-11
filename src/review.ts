@@ -9,13 +9,13 @@ export interface ReviewView { session?: Session; branch?: ReviewBranch; sessions
 export interface Selection { key: string; draftKey: string; legacyDraftKey?: string; session: Session; file: string; pair: Pair; target?: 'directory' }
 export interface MarkRequest { session: string; files: { path: string; fingerprint: string; checked: boolean }[]; directory?: string }
 export interface PurgedReview { session: Session; targets: { path: string; target: 'file' | 'directory' }[] }
-/** Counts after a base switch. Inherited files are included in reviewed. */
 /** The base switch was saved, but reading the CR under the new base failed. */
 export class RebaseRefreshError extends Error {
   constructor(readonly base: string, readonly previous: { base: string; label: string }, cause: unknown) {
-    super('已切换到新基点 ' + base.slice(0, 8) + '，但刷新失败：' + messageOf(cause));
+    super('已切换到新基点 ' + base.slice(0, 8) + '，但刷新失败：' + messageOf(cause), { cause });
   }
 }
+/** Counts after a base switch. Inherited files are included in reviewed. */
 export interface RebaseResult { session: Session; previous: { base: string; label: string }; reviewed: number; inherited: number; changed: number; pending: number; comments: number; unplaced: number }
 export class ReviewService {
   readonly state: ReviewState;
@@ -255,7 +255,7 @@ export class ReviewService {
     try { await this.refresh(); }
     catch (error) { throw new RebaseRefreshError(commit, { base: session.base, label: session.label }, error); }
     const current = this.view.session;
-    if (!current || current.id !== session.id) throw new Error('CR 已改变，请刷新');
+    if (!current || current.id !== session.id) throw new RebaseRefreshError(commit, { base: session.base, label: session.label }, new Error('分支或当前 CR 已改变，请刷新'));
     const files = this.view.files.filter(file => !file.commentOnly && !file.error);
     const unplaced = this.view.notes.comments.filter(comment => {
       if (!comment.anchor) return false;

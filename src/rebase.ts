@@ -107,8 +107,25 @@ export function replay(reviewed: Pair, base: Snapshot): Replay | undefined {
   if (!upstream || !change) return undefined;
   const all = [...upstream.map(hunk => ({ hunk, mine: false })), ...change.map(hunk => ({ hunk, mine: true }))]
     .sort((x, y) => x.hunk.aStart - y.hunk.aStart || Number(x.mine) - Number(y.mine));
-  // Adjacent changes conflict too: the change next to a reviewed line may alter what that line means.
-  const overlaps = (x: Hunk, y: Hunk): boolean => x.aStart <= y.aEnd && y.aStart <= x.aEnd;
+  /**
+   * Last original position a change could occupy. compact() placed pure insertions and deletions at
+   * their earliest equivalent position; among repeated lines they could equally sit further down, and
+   * a change touching any of those positions must conflict, as it does in git merge.
+   */
+  const reach = (item: { hunk: Hunk; mine: boolean }): number => {
+    const { hunk } = item, inserted = item.mine ? theirs : ours, count = hunk.bEnd - hunk.bStart;
+    if (!count && hunk.aStart < hunk.aEnd) {
+      let start = hunk.aStart, end = hunk.aEnd;
+      while (end < original.length && original[start] === original[end]) { start++; end++; }
+      return end;
+    }
+    if (count && hunk.aStart === hunk.aEnd) {
+      let at = hunk.aStart, turn = 0;
+      while (at < original.length && original[at] === inserted[hunk.bStart + turn % count]) { at++; turn++; }
+      return at;
+    }
+    return hunk.aEnd;
+  };
   // Lines of one side's version of original[from, to), given that side's hunks inside the range.
   const version = (hunks: Hunk[], lines: string[], from: number, to: number): string[] => {
     const result: string[] = [];
@@ -123,8 +140,10 @@ export function replay(reviewed: Pair, base: Snapshot): Replay | undefined {
   const lines: string[] = [];
   let cursor = 0, conflicts = 0;
   for (let index = 0; index < all.length;) {
-    const group = [all[index++]];
-    while (index < all.length && group.some(item => overlaps(item.hunk, all[index].hunk))) group.push(all[index++]);
+    // Adjacent changes conflict too: the change next to a reviewed line may alter what that line means.
+    const group = [all[index]];
+    let end = reach(all[index++]);
+    while (index < all.length && all[index].hunk.aStart <= end) { end = Math.max(end, reach(all[index])); group.push(all[index++]); }
     const from = Math.min(...group.map(item => item.hunk.aStart)), to = Math.max(...group.map(item => item.hunk.aEnd));
     append(lines, original, cursor, from);
     const base = version(group.filter(item => !item.mine).map(item => item.hunk), ours, from, to);

@@ -1,6 +1,7 @@
 const { test } = require('node:test'), assert = require('node:assert/strict');
-const fs = require('node:fs/promises'), path = require('node:path'), Module = require('node:module');
-const { fixture } = require('./fixtures.cjs');
+const fs = require('node:fs/promises'), path = require('node:path'), os = require('node:os'), Module = require('node:module');
+const { execFileSync } = require('node:child_process');
+const { fixture, env } = require('./fixtures.cjs');
 const { diffLines, replay, sameChange, textLines } = require('../dist/rebase');
 const { GitRepository } = require('../dist/git'), { ReviewService } = require('../dist/review');
 const { anchorFor, locate } = require('../dist/anchors');
@@ -88,6 +89,54 @@ test('重放边界：同点插入、相邻改动、上游删掉我改的行或�
   assert.equal(conflicts('a\nB\nc\nd\n', 'a\nc\nd\n'), 1, 'upstream deleted the line I modified');
   assert.equal(conflicts('a\nb\nmine\nc\nd\n', 'a\nb\nd\n'), 1, 'upstream deleted the line next to my insertion');
   assert.equal(conflicts('A\nb\nc\nd\n', 'a\nb\nc\nD\n'), 0, 'separated by an unchanged line');
+  // Among repeated lines a change can sit at several equivalent positions; touching any of them conflicts.
+  const functions = 'function a() {\n  x();\n}\nfunction b() {\n  x();\n}\n';
+  const audited = { left: text(functions), right: text(swap(functions, 'function b() {\n  x();\n', 'function b() {\n  x();\n  audit();\n')) };
+  assert.equal(replay(audited, text('function a() {\n  x();\n}\n')).conflicts, 1, 'upstream removed the function the line was added to');
+  assert.ok(!sameChange(audited, { left: text('function a() {\n  x();\n}\n'), right: text('function a() {\n  x();\n  audit();\n}\n') }));
+  const repeated = { left: text('x\nx\nx\ny\n'), right: text('x\nx\ny\n') };
+  assert.equal(replay(repeated, text('x\nx\nx\nY\n')).conflicts, 1, 'a deleted repeat could be the one next to the upstream change');
+});
+
+test('与 git merge-file 对照：重放无冲突时，git 也能合并出相同内容（固定种子）', async t => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'cr-merge-oracle-'));
+  t.after(() => fs.rm(folder, { recursive: true, force: true }));
+  let seed = 4242;
+  const random = (limit) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % limit; };
+  // Repetitive lines, as in real code, make equivalent alignments common.
+  const words = ['{', '}', '', 'x();', 'y();', 'return;'];
+  const sample = () => Array.from({ length: random(20) }, () => words[random(words.length)]);
+  const edit = (from) => {
+    const result = [...from];
+    for (let count = 1 + random(4); count > 0; count--) {
+      const at = random(result.length + 1), kind = random(3);
+      if (kind === 0 || !result.length) result.splice(at, 0, words[random(words.length)]);
+      else if (kind === 1) result.splice(Math.min(at, result.length - 1), 1);
+      else result[Math.min(at, result.length - 1)] = words[random(words.length)];
+    }
+    return result;
+  };
+  const file = (name, lines) => { const target = path.join(folder, name); require('node:fs').writeFileSync(target, lines.map(line => line + '\n').join('')); return target; };
+  let compared = 0;
+  for (let round = 0; round < 200; round++) {
+    const base = sample(), mine = edit(base), upstream = edit(base);
+    const asText = lines => text(lines.map(line => line + '\n').join(''));
+    const replayed = replay({ left: asText(base), right: asText(mine) }, asText(upstream));
+    if (replayed.conflicts) continue;
+    let output;
+    try { output = execFileSync('git', ['merge-file', '-p', file('upstream', upstream), file('base', base), file('mine', mine)], { env, encoding: 'utf8' }); }
+    catch (error) {
+      assert.ok(error.status > 0 && error.status < 128, 'git merge-file failed to run');
+      // git may still mark a region where both sides made the identical change; resolve exactly those.
+      output = error.stdout.replace(/^<{7}[^\n]*\n([\s\S]*?)^={7}\n([\s\S]*?)^>{7}[^\n]*\n/gm, (block, ours, theirs) => {
+        assert.equal(ours, theirs, 'replay reported no conflict where git sees different changes:\n' + JSON.stringify({ base, mine, upstream }));
+        return ours;
+      });
+    }
+    assert.equal(replayed.lines.join('\n'), output, JSON.stringify({ base, mine, upstream }));
+    compared++;
+  }
+  assert.ok(compared > 60, 'enough conflict-free samples: ' + compared);
 });
 
 test('固定种子性质检查：行级比较可还原，空改动重放等于原样', () => {
@@ -273,6 +322,12 @@ test('旧基点读取失败（如差异超限）时仍能切走，树保留对�
   f.service.refresh = async () => { if (++calls === 1) throw new Error('模拟读取失败'); return refresh(); };
   await assert.rejects(f.service.rebase(f.oldBase, 'back', { session: f.session.id, base: f.newBase }), /已切换到新基点 \w{8}，但刷新失败：模拟读取失败/);
   assert.equal((await f.service.state.active(f.session.branch)).base, f.oldBase);
+  // The branch changes while the switch refreshes: the saved switch is reported the same way.
+  f.service.refresh = async () => { f.git('switch', '-qc', 'elsewhere'); return refresh(); };
+  const error = await f.service.rebase(f.newBase, 'again', { session: f.session.id, base: f.oldBase }).then(() => undefined, value => value);
+  assert.match(error.message, /已切换到新基点 \w{8}，但刷新失败：分支或当前 CR 已改变/);
+  assert.deepEqual(error.previous, { base: f.oldBase, label: 'back' }); assert.equal(error.base, f.newBase);
+  f.git('switch', '-q', 'feature'); assert.equal((await f.service.state.active(f.session.branch)).base, f.newBase);
 });
 function loadTree() {
   const mock = { EventEmitter: Emitter, ThemeColor: class {}, ThemeIcon: class { static File = {}; }, TreeItem: class {},
