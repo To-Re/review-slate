@@ -65,6 +65,12 @@ test('改动等价：同样的增删行出现在别的位置，不能沿用已�
   const deletable = 'function isCached() {\n  return false;\n}\nfunction canDelete() {\n  return true;\n}\n';
   assert.ok(sameChange(pair(checks, cached), pair(header + checks, header + cached)));
   assert.ok(!sameChange(pair(checks, cached), pair(header + checks, header + deletable)), 'same line changed in another function');
+  // Deliberately stricter than git: a new function after a() could equally sit just before its closing brace,
+  // which touches the upstream edit of a()'s last statement. git merge-file merges this cleanly; we ask for a re-review.
+  const two = 'function a() {\n  x();\n}\nfunction b() {\n  y();\n}\n';
+  const added = swap(two, '}\nfunction b', '}\nfunction n() {\n  z();\n}\nfunction b');
+  const edited = swap(two, '  x();', '  x(1);');
+  assert.ok(!sameChange(pair(two, added), pair(edited, swap(added, '  x();', '  x(1);'))), 'insertion next to an upstream edit at an equivalent position');
 });
 
 test('重放：把已审改动放到新基点；同一处被新基点改过时显示新基点并计数', () => {
@@ -124,7 +130,7 @@ test('与 git merge-file 对照：重放无冲突时，git 也能合并出相同
     const replayed = replay({ left: asText(base), right: asText(mine) }, asText(upstream));
     if (replayed.conflicts) continue;
     let output;
-    try { output = execFileSync('git', ['merge-file', '-p', file('upstream', upstream), file('base', base), file('mine', mine)], { env, encoding: 'utf8' }); }
+    try { output = execFileSync('git', ['merge-file', '-p', file('upstream', upstream), file('base', base), file('mine', mine)], { cwd: folder, env, encoding: 'utf8' }); }
     catch (error) {
       assert.ok(error.status > 0 && error.status < 128, 'git merge-file failed to run');
       // git may still mark a region where both sides made the identical change; resolve exactly those.

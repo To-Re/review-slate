@@ -244,7 +244,7 @@ export class ReviewService {
   async rebase(base: string, label: string, expected: { session: string; base: string }): Promise<RebaseResult> {
     // Checked against storage rather than the view: a failed read of the old base must not block leaving it.
     const branch = await this.repo.branch(), session = await this.state.active(branch);
-    if (!session || session.id !== expected.session || session.base !== expected.base) throw new Error('CR 或基点已改变，请刷新后重新切换');
+    if (!session || session.id !== expected.session || session.base !== expected.base) throw new Error('CR 或基点已改变，请刷新后重新切换；如果已切换 Git 分支，请先切回这条 CR 所属的分支');
     const commit = await this.repo.resolve(base);
     if (!isCommit(commit)) throw new Error('请先选择一个有效提交');
     if (commit === session.base) throw new Error('新基点与当前基点相同，未切换');
