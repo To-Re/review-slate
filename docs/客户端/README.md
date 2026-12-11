@@ -1,6 +1,6 @@
 # VSIX 客户端
 
-维护责任：客户端研发；状态：现行；最后核查：2026-11-18。适用范围：`main` 的 VS Code 系 VSIX，含 Trae / Trae CN 兼容目标。本分支版本为 1.0.4，新增多仓库审阅记录；安装入口见 [1.0.4 Release](https://github.com/To-Re/review-slate/releases/tag/v1.0.4)，实际可用性以 Release 及其附件为准。发布范围见[项目现状](../项目现状.md)，实际测试与宿主验证见[测试记录](../测试/验证记录.md)。
+维护责任：客户端研发；状态：现行；最后核查：2026-12-11。适用范围：`main` 的 VS Code 系 VSIX，含 Trae / Trae CN 兼容目标。本分支源码为 1.0.5 候选，新增切换当前 CR 的基点，尚未发布；最新发布为 1.0.4（多仓库审阅记录），安装入口见 [1.0.4 Release](https://github.com/To-Re/review-slate/releases/tag/v1.0.4)，实际可用性以 Release 及其附件为准。发布范围见[项目现状](../项目现状.md)，实际测试与宿主验证见[测试记录](../测试/验证记录.md)。
 
 本目录维护客户端实现、运行和数据恢复。业务规则见[产品](../产品/README.md)，交互规范见[设计](../设计/README.md)，使用步骤见[用户文档](../用户文档/使用指南.md)。Codex 研发单独保存在 `beta`，不属于本分支客户端与安装包。
 
@@ -11,6 +11,7 @@
 | 入口 | 代码 | 职责 |
 | --- | --- | --- |
 | 审阅设置、基点选择 | [settings.ts](../../src/settings.ts)、[baselines.ts](../../src/baselines.ts)、[commit-picker.ts](../../src/commit-picker.ts) | 仓库、默认基点、原生 Quick Pick 和完整 SHA |
+| 切换当前 CR 的基点 | [extension.ts](../../src/extension.ts)、[rebase.ts](../../src/rebase.ts) | 选择新基点、结果与撤销通知；改动重放与沿用判断，见[本地审阅引擎](本地审阅引擎.md#切换基点与沿用判断) |
 | 审阅记录 | [history.ts](../../src/history.ts) | 当前 CR、分支分组、归档和删除未完成状态；多仓库时按仓库分组 |
 | 变更文件 | [tree.ts](../../src/tree.ts) | 稳定节点 ID、目录聚合、手动 checkbox、装饰及可访问名称 |
 | 评论区 | [panel.ts](../../src/panel.ts)、[comments.js](../../media/comments.js)、[comments.css](../../media/comments.css) | 本地 Webview、目标评论、概览、草稿及保存确认 |
