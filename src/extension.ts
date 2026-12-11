@@ -635,13 +635,14 @@ export class ReviewExtension implements vscode.Disposable {
     await vscode.commands.executeCommand('codeReview.files.focus');
     if (base !== session.base) {
       // The graph also lists upstream commits the branch does not contain yet; their changes would show reversed.
-      let fork: string | undefined, reason = '';
-      try { fork = await selected.forkPoint(base); } catch (error) { reason = messageOf(error).slice(0, 300); }
+      // Unrelated histories make merge-base fail without output; its raw command line is no help to the user.
+      let fork: string | undefined;
+      try { fork = await selected.forkPoint(base); } catch { fork = undefined; }
       if (fork !== base) {
         const keep = '仍以此提交为基点', useFork = fork ? '改用共同祖先 ' + fork.slice(0, 8) : undefined, reversed = '以它为基点时，它包含而当前分支没有的改动会以反向改动出现在 Diff 中。';
         const choice = await vscode.window.showWarningMessage(fork ? '所选提交 ' + base.slice(0, 8) + ' 不在当前分支的历史中' : '无法确认所选提交 ' + base.slice(0, 8) + ' 与当前分支的关系', {
           modal: true, detail: fork ? reversed + '分支还没有 rebase 到它时，通常应使用它与当前 HEAD 的共同祖先。'
-            : '没有取得它与当前 HEAD 的共同祖先，两者的历史可能不相交：' + reason + '\n' + reversed
+            : '没有取得它与当前 HEAD 的共同祖先：两者的历史可能不相交，也可能是 Git 读取失败。' + reversed
         }, ...(useFork ? [useFork] : []), keep);
         if (useFork && fork && choice === useFork) { base = fork; label = 'Git 图形选中提交与 HEAD 的共同祖先'; }
         else if (choice !== keep) return;

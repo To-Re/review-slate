@@ -492,7 +492,7 @@ test('编辑器入口：点击对比起点切换基点、来源分支排前、�
   // Without a common ancestor only the commit itself is offered.
   const orphan = f.git('commit-tree', 'HEAD^{tree}', '-m', 'unrelated history');
   await commands.get('codeReview.rebaseFromCommit')(graph, { id: orphan }); await app.whenIdle();
-  assert.match(warnings.at(-1)[0], /无法确认所选提交 \w{8} 与当前分支的关系/); assert.match(warnings.at(-1)[1].detail, /共同祖先/);
+  assert.match(warnings.at(-1)[0], /无法确认所选提交 \w{8} 与当前分支的关系/); assert.match(warnings.at(-1)[1].detail, /共同祖先/); assert.doesNotMatch(warnings.at(-1)[1].detail, /Command failed|merge-base|--no-optional-locks/);
   assert.deepEqual(warnings.at(-1)[2], ['仍以此提交为基点']); assert.equal(app.service.view.session.base, f.oldBase);
   warn = actions => actions[0];
   await commands.get('codeReview.rebaseFromCommit')(graph, { id: ahead }); await app.whenIdle();
