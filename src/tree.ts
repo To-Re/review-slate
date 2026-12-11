@@ -29,12 +29,24 @@ export function isTestFile(file: string): boolean {
 }
 function fileDetails(row: ReviewFile, dirty: boolean) {
   const test = isTestFile(row.path);
-  const label = row.error ? '读取失败' : dirty ? '未保存' : row.commentOnly ? (row.deletedOnly ? '已删除评论' : '保留的评论') : { pending: '待审', reviewed: '已审', changed: '需复审' }[row.status];
+  const label = row.error ? '读取失败' : dirty ? '未保存' : row.commentOnly ? (row.deletedOnly ? '已删除评论' : '保留的评论') :
+    row.inherited ? '沿用已审' : { pending: '待审', reviewed: '已审', changed: '需复审' }[row.status];
   const change = row.left.mode === '000000' ? '新增' : row.right.mode === '000000' ? '删除' : '修改';
-  const tooltip = row.path + '\n' + (row.commentOnly ? '' : change + ' · ') + label + (test ? ' · 测试文件' : '') + '\n' + (row.error || row.left.mode + ' → ' + row.right.mode);
+  const rebase = row.error || row.commentOnly ? '' : row.inherited ? '\n切换基点后，本分支对此文件的改动与上次已审一致，沿用已审。' :
+    row.rebased && row.status === 'changed' ? '\n切换基点后改动与上次已审不同。右键“查看上次审阅后的变化”，选“与上次已审改动的差别”只看不同之处。' : '';
+  const tooltip = row.path + '\n' + (row.commentOnly ? '' : change + ' · ') + label + (test ? ' · 测试文件' : '') + '\n' + (row.error || row.left.mode + ' → ' + row.right.mode) + rebase;
   const color = row.error ? 'error' : dirty || row.status === 'changed' ? 'changed' : row.commentOnly ? 'comment' : change === '新增' ? 'added' : change === '删除' ? 'deleted' : 'modified';
   const badge = row.error || dirty || row.status === 'changed' ? '!' : test ? 'T' : row.commentOnly ? 'C' : change === '新增' ? 'A' : change === '删除' ? 'D' : 'M';
   return { test, label, change, tooltip, color, badge };
+}
+function baseNode(view: ReviewView): TreeNode {
+  const session = view.session!;
+  return { kind: 'base', id: 'base', base: session.base,
+    label: '对比起点：' + session.label.replace(' 的分叉基点', ' 的分叉提交'),
+    detail: (view.baseCommit?.subject || '固定提交') + ' · ' + session.base.slice(0, 8),
+    tooltip: '从这次提交开始，对比当前分支和工作区的全部变化。\n来源：' + session.label + '\n提交说明：' + (view.baseCommit?.subject || '') +
+      '\n提交日期：' + (view.baseCommit?.date || '') + '\n完整 SHA：' + session.base +
+      '\n点击切换这条 CR 的基点，已审和评论沿用；要另起一轮请用“新建审阅”。旁边的复制按钮可复制完整 SHA。' };
 }
 const resource = (file: string, session: string): vscode.Uri => vscode.Uri.from({ scheme: 'code-review-tree', authority: session, path: '/' + file });
 interface CommentCounts { open: number; resolved: number }
@@ -77,7 +89,9 @@ export class ReviewTree implements vscode.TreeDataProvider<TreeNode>, vscode.Fil
       }
     }
     if (view.error) {
-      this.nodes = [{ kind: 'message', id: 'error', label: '读取失败，点击重试', tooltip: view.error, retry: true }];
+      this.nodes = [{ kind: 'message', id: 'error', label: '读取失败，点击重试', tooltip: view.error, retry: true },
+        // The base stays switchable, e.g. when the old base makes the diff exceed the size limit.
+        ...(view.session ? [baseNode(view)] : [])];
     } else if (!view.session) this.nodes = [];
     else {
       const session = view.session;
@@ -116,11 +130,7 @@ export class ReviewTree implements vscode.TreeDataProvider<TreeNode>, vscode.Fil
       };
       sort(root);
       this.nodes = [
-        { kind: 'base', id: 'base', base: session.base,
-          label: '对比起点：' + session.label.replace(' 的分叉基点', ' 的分叉提交'),
-          detail: (view.baseCommit?.subject || '固定提交') + ' · ' + session.base.slice(0, 8),
-          tooltip: '从这次提交开始，对比当前分支和工作区的全部变化。\n来源：' + session.label + '\n提交说明：' + (view.baseCommit?.subject || '') +
-            '\n提交日期：' + (view.baseCommit?.date || '') + '\n完整 SHA：' + session.base + '\n点击更换；旁边的复制按钮可复制完整 SHA。' },
+        baseNode(view),
         ...(root.children!.length ? root.children! : [{ kind: 'message' as const, id: 'empty', label: '与基点相比没有改动' }])
       ];
     }
@@ -213,7 +223,7 @@ export class ReviewTree implements vscode.TreeDataProvider<TreeNode>, vscode.Fil
     if (node.kind === 'base') {
       item.iconPath = new vscode.ThemeIcon('git-commit', new vscode.ThemeColor('codeReview.commentForeground'));
       item.contextValue = 'comparisonBase'; item.description = node.detail;
-      item.command = { command: 'codeReview.configure', title: '更换基点' };
+      item.command = { command: 'codeReview.rebase', title: '切换基点' };
     } else if (node.kind === 'folder') {
       const details = this.directoryDetails(node);
       item.contextValue = 'reviewDirectory'; item.description = details.description; item.tooltip = details.tooltip;

@@ -2,7 +2,7 @@
   "name": "code-review",
   "displayName": "ReviewSlate",
   "description": "在编辑器里审阅文件变更、留下批注并交给 Agent 处理。固定基点，保存进度，无需服务器。",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "publisher": "to-re",
   "license": "MIT",
   "engines": {
@@ -79,6 +79,11 @@
         "command": "codeReview.configure",
         "title": "ReviewSlate：选择基点",
         "icon": "$(git-commit)"
+      },
+      {
+        "command": "codeReview.rebase",
+        "title": "ReviewSlate：切换当前 CR 的基点…",
+        "icon": "$(git-compare)"
       },
       {
         "command": "codeReview.repository",
@@ -279,6 +284,11 @@
           "command": "codeReview.copyBase",
           "when": "view == codeReview.files && viewItem == comparisonBase",
           "group": "base@1"
+        },
+        {
+          "command": "codeReview.rebase",
+          "when": "view == codeReview.files && viewItem == comparisonBase",
+          "group": "base@2"
         },
         {
           "command": "codeReview.commentDirectory",

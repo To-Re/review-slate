@@ -1,19 +1,24 @@
 import { CommentRepository, Notes } from './comments';
-import { Anchor } from './anchors';
+import { Anchor, locate } from './anchors';
 import { CommitChoice, GitRepository } from './git';
-import { absent, checkPath, hash, isNotes, LegacyComparison, messageOf, Pair, pairId, recordId, ReviewBranch, ReviewFile, ReviewRecords, SCAN_LIMIT, Session, snapshotId } from './model';
+import { absent, checkPath, hash, isCommit, isNotes, LegacyComparison, messageOf, Pair, pairId, recordId, ReviewBranch, ReviewedFile, ReviewFile, ReviewRecords, SCAN_LIMIT, Session, snapshotId } from './model';
+import { sameChange } from './rebase';
 import { ReviewState } from './state';
 
 export interface ReviewView { session?: Session; branch?: ReviewBranch; sessions?: Session[]; purgePending?: string[]; baseCommit?: CommitChoice; files: ReviewFile[]; notes: Notes; error?: string }
 export interface Selection { key: string; draftKey: string; legacyDraftKey?: string; session: Session; file: string; pair: Pair; target?: 'directory' }
 export interface MarkRequest { session: string; files: { path: string; fingerprint: string; checked: boolean }[]; directory?: string }
 export interface PurgedReview { session: Session; targets: { path: string; target: 'file' | 'directory' }[] }
+/** Counts after a base switch. Inherited files are included in reviewed. */
+export interface RebaseResult { session: Session; previous: { base: string; label: string }; reviewed: number; inherited: number; changed: number; pending: number; comments: number; unplaced: number }
 export class ReviewService {
   readonly state: ReviewState;
   readonly comments: CommentRepository;
   view: ReviewView = { files: [], notes: { comments: [], replies: new Map() } };
   private records: ReviewRecords = Object.create(null);
   private viewRevision = 0;
+  /** sameChange results by reviewed record and current pair; both are content-addressed. */
+  private readonly sameChanges = new Map<string, boolean>();
   constructor(readonly repo: GitRepository, storage: string) {
     this.state = new ReviewState(storage, repo.root); this.comments = new CommentRepository(repo.root);
   }
@@ -32,8 +37,10 @@ export class ReviewService {
   async refresh(): Promise<void> {
     for (;;) {
       const revision = this.viewRevision;
+      let read: { branch: ReviewBranch; session?: Session } | undefined;
       try {
         const branch = await this.repo.branch(), session = await this.state.active(branch), sessions = await this.state.sessions();
+        read = { branch, session };
         const purgePending = await this.state.pendingPurges();
         const notes = await this.comments.sync(session, sessions.filter(item => !purgePending.includes(item.id)), async () => {
           if ((await this.repo.branch()).key !== branch.key || JSON.stringify(await this.state.sessions()) !== JSON.stringify(sessions)) {
@@ -49,7 +56,7 @@ export class ReviewService {
         const files = await this.repo.scan(session.base, Object.keys(records));
         for (const file of files) {
           const record = Object.hasOwn(records, file.path) ? records[file.path] : undefined;
-          if (!file.error && record) file.status = file.fingerprint === recordId(record) ? 'reviewed' : 'changed';
+          if (!file.error && record) await this.judge(session, file, record);
         }
         const visible = new Set(files.map(file => file.path));
         const activePaths = new Set(notes.comments.filter(comment => comment.target !== 'directory').map(comment => comment.path));
@@ -75,7 +82,9 @@ export class ReviewService {
         this.viewRevision++; return;
       } catch (error) {
         if (revision !== this.viewRevision) continue;
-        this.view = { ...this.view, files: [], error: messageOf(error) };
+        // Name the CR whose read failed, so its base can still be switched (e.g. a diff over the size limit).
+        const known = read && { ...read, baseCommit: read.session?.base === this.view.baseCommit?.oid ? this.view.baseCommit : undefined };
+        this.view = { ...this.view, ...known, files: [], error: messageOf(error) };
         this.viewRevision++; throw error;
       }
     }
@@ -137,8 +146,11 @@ export class ReviewService {
           (changed ? selected.pair.left.data.length + selected.pair.right.data.length : 0);
         if (size > SCAN_LIMIT) throw new Error('本次差异超过 80 MiB，请选择更近的基点');
         const files = this.view.files.filter(row => row.path !== file);
-        if (changed || retained) files.push({ path: file, ...selected.pair, fingerprint, commentOnly: !changed, deletedOnly: !changed && !activeComment,
-          status: record ? (fingerprint === recordId(record) ? 'reviewed' : 'changed') : 'pending' });
+        const row: ReviewFile = { path: file, ...selected.pair, fingerprint, commentOnly: !changed, deletedOnly: !changed && !activeComment, status: 'pending' };
+        if (record && changed) await this.judge(selected.session, row, record);
+        if (!current()) return;
+        if (revision !== this.viewRevision) continue;
+        if (changed || retained) files.push(row);
         this.view.files = files.sort((a, b) => a.path.localeCompare(b.path));
         this.viewRevision++; return selected;
       } catch (error) {
@@ -188,6 +200,58 @@ export class ReviewService {
   async assertCurrent(session: Session): Promise<void> {
     const branch = await this.repo.branch(), active = await this.state.active(branch);
     if (branch.key !== session.branch?.key || active?.id !== session.id) throw new Error('分支或 CR 已改变，草稿已保留，请重新选择审阅对象');
+    // Pages captured before a base switch show the old base; they must not write to the switched CR.
+    if (active.base !== session.base) throw new Error('这条 CR 的基点已切换，草稿已保留，请从变更文件重新打开');
+  }
+  /**
+   * A recorded file whose base side differs from the reviewed pair can only come from a base switch.
+   * It stays reviewed when its own change is the one that was reviewed; otherwise it needs a re-review.
+   */
+  private async judge(session: Session, file: ReviewFile, record: ReviewedFile): Promise<void> {
+    file.status = file.fingerprint === recordId(record) ? 'reviewed' : 'changed';
+    file.rebased = file.inherited = undefined;
+    if (file.status === 'reviewed' || record.left.hash === snapshotId(file.left)) return;
+    file.rebased = true;
+    const key = recordId(record) + ':' + file.fingerprint;
+    let same = this.sameChanges.get(key);
+    if (same === undefined) {
+      same = sameChange({ left: await this.state.snapshot(session, record.left), right: await this.state.snapshot(session, record.right) }, file);
+      if (this.sameChanges.size >= 4096) this.sameChanges.clear();
+      this.sameChanges.set(key, same);
+    }
+    if (same) { file.status = 'reviewed'; file.inherited = true; }
+  }
+  /**
+   * Moves the current CR to another base, keeping its ID, reviewed records and comments.
+   * The new base is scanned before anything is saved; the switch itself is one catalog replacement.
+   */
+  async rebase(base: string, label: string, expected: { session: string; base: string }): Promise<RebaseResult> {
+    // Checked against storage rather than the view: a failed read of the old base must not block leaving it.
+    const branch = await this.repo.branch(), session = await this.state.active(branch);
+    if (!session || session.id !== expected.session || session.base !== expected.base) throw new Error('CR 或基点已改变，请刷新后重新切换');
+    const commit = await this.repo.resolve(base);
+    if (!isCommit(commit)) throw new Error('请先选择一个有效提交');
+    if (commit === session.base) throw new Error('新基点与当前基点相同，未切换');
+    await this.repo.scan(commit, Object.keys(await this.state.records(session)));
+    if ((await this.repo.branch()).key !== branch.key) throw new Error('分支已改变，请重新选择基点');
+    await this.assertCurrent(session);
+    await this.state.rebase(session.id, commit, label, branch, session.base);
+    try { await this.refresh(); }
+    catch (error) { throw new Error('已切换到新基点 ' + commit.slice(0, 8) + '，但刷新失败：' + messageOf(error)); }
+    const current = this.view.session;
+    if (!current || current.id !== session.id) throw new Error('CR 已改变，请刷新');
+    const files = this.view.files.filter(file => !file.commentOnly && !file.error);
+    const unplaced = this.view.notes.comments.filter(comment => {
+      if (!comment.anchor) return false;
+      const row = this.view.files.find(file => file.path === comment.path);
+      return ['changed', 'unavailable'].includes(locate(comment.anchor, row && !row.error ? row : undefined).kind);
+    }).length;
+    return {
+      session: current, previous: { base: session.base, label: session.label },
+      reviewed: files.filter(file => file.status === 'reviewed').length, inherited: files.filter(file => file.inherited).length,
+      changed: files.filter(file => file.status === 'changed').length, pending: files.filter(file => file.status === 'pending').length,
+      comments: this.view.notes.comments.length, unplaced
+    };
   }
   async openReview(id: string): Promise<void> {
     await this.state.open(id, await this.repo.branch());

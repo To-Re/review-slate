@@ -1,15 +1,16 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
 import { Anchor, anchorFor, locate } from './anchors';
-import { baselineOptions } from './baselines';
+import { baselineOptions, rebaseOptions } from './baselines';
 import { pickCommit } from './commit-picker';
 import { noteStatus, replyMatches, sameTarget } from './comments';
 import { GitRepository } from './git';
 import { handoffText } from './handoff';
 import { HistoryNode, RepositoryReviews, ReviewHistory } from './history';
-import { decode, hash, isCommit, isNotes, LegacyComparison, messageOf, Pair, snapshotId, snapshotText } from './model';
+import { decode, DefaultBase, hash, isCommit, isNotes, LegacyComparison, messageOf, Pair, Snapshot, snapshotId, snapshotText } from './model';
 import { CommentPanel, PanelMessage } from './panel';
-import { ReviewService, Selection } from './review';
+import { replay } from './rebase';
+import { RebaseResult, ReviewService, Selection } from './review';
 import { ReviewSettings, SettingNode } from './settings';
 import { ReviewState } from './state';
 import { filesIn, markRequest, ReviewTree, treeFilter, TreeFilter, treeFilterLabels, TreeNode } from './tree';
@@ -89,7 +90,7 @@ export class ReviewExtension implements vscode.Disposable {
       }));
     const commands: Record<string, (node: TreeNode | undefined, current: CurrentNavigation, allowBatch: boolean) => Promise<void>> = {
       configure: () => this.configure(), defaultBase: () => this.configure(true), repository: () => this.selectRepository(true),
-      newReview: () => this.configure(false, true),
+      newReview: () => this.configure(false, true), rebase: () => this.rebase(),
       newFromCommit: () => this.newFromCommit(),
       copyBase: node => this.copyBase(node),
       expandAll: () => this.tree.expandAll(this.view),
@@ -407,7 +408,7 @@ export class ReviewExtension implements vscode.Disposable {
     await this.refreshSettings();
     // A file opened while the scan was running owns its freshly read selection.
     if (navigation !== this.navigation || service !== this.service) return;
-    if (this.selected?.session.id !== service.view.session?.id) { this.selected = undefined; this.anchor = undefined; }
+    if (this.selected?.session.id !== service.view.session?.id || this.selected?.session.base !== service.view.session?.base) { this.selected = undefined; this.anchor = undefined; }
     const selected = this.selected;
     if (selected && !this.anchor && selected.target !== 'directory') {
       const row = service.view.files.find(file => file.path === selected.file);
@@ -430,7 +431,9 @@ export class ReviewExtension implements vscode.Disposable {
         entry = { ...entry, selection: original.selection, root: original.root, full: original.full && entry.full };
       } else return;
     }
-    return entry?.root === this.service?.repo.root && entry?.selection.session.id === this.service?.view.session?.id ? entry : undefined;
+    const session = this.service?.view.session;
+    // A Diff opened before a base switch belongs to the same CR ID but shows the old base.
+    return entry?.root === this.service?.repo.root && entry?.selection.session.id === session?.id && entry?.selection.session.base === session?.base ? entry : undefined;
   }
   private activeTabChanged(): void {
     const group = vscode.window.tabGroups?.activeTabGroup, tab = group?.activeTab;
@@ -527,6 +530,48 @@ export class ReviewExtension implements vscode.Disposable {
     this.selected = undefined; this.anchor = undefined;
     if (newReview && service.view.session) void vscode.window.showInformationMessage(previous.has(service.view.session.id) ?
       '已打开此分支与基点的已有审阅，进度和评论已保留。' : '已新建审阅，原审阅记录仍保留。');
+  }
+  /** Move the current CR to another base; reviewed records and comments stay with the CR. */
+  private async rebase(): Promise<void> {
+    if (!this.service) await this.selectRepository(false);
+    const service = this.service, session = service?.view.session;
+    if (!service || !session) throw new Error('当前分支还没有 CR，请先新建审阅');
+    const references = await service.repo.mainReferences(), saved = await service.state.defaultBase();
+    const choice = await vscode.window.showQuickPick(rebaseOptions(references, saved, session), {
+      title: '切换当前 CR 的基点', placeHolder: '已审和评论沿用到新基点；改动有变化的文件标为需复审。分支取它与当前 HEAD 的共同祖先'
+    });
+    if (!choice) return;
+    let source: DefaultBase | undefined = choice.source, label: string;
+    if (choice.chooseCommit) source = await pickCommit(service.repo);
+    else if (choice.enterReference) {
+      const value = (await vscode.window.showInputBox({
+        title: '切换当前 CR 的基点 · 输入引用', prompt: '分支、标签、提交 SHA 或其他引用；使用它指向的提交，不取共同祖先。只读解析，不 fetch',
+        validateInput: text => !text.trim() ? '请输入引用' : text.length > 1024 || /[\0\r\n]/.test(text) ? '引用无效' : undefined
+      }))?.trim();
+      if (value) source = { kind: 'commit', ref: value, label: value.length > 60 ? value.slice(0, 60) + '…' : value };
+    }
+    if (!source) return;
+    const base = source.kind === 'branch' ? await service.repo.forkPoint(source.ref) : await service.repo.resolve(source.ref);
+    label = source.kind === 'branch' ? source.label + ' 的分叉基点' : choice.enterReference ? source.label + ' 指向的提交' : '指定提交';
+    if (base === session.base) { void vscode.window.showInformationMessage('新基点与当前基点相同，未切换。'); return; }
+    await this.switchBase(service, base, label, session);
+  }
+  private async switchBase(service: ReviewService, base: string, label: string, expected: { id: string; base: string }, undo = false): Promise<void> {
+    if (service !== this.service) throw new Error('当前仓库已切换，请重新选择');
+    const result = await service.rebase(base, label, { session: expected.id, base: expected.base });
+    this.selected = undefined; this.anchor = undefined; this.overview = undefined;
+    if (undo) { void vscode.window.showInformationMessage('已切回原基点 ' + base.slice(0, 8) + '。'); return; }
+    const action = '撤销切换';
+    void vscode.window.showInformationMessage(this.rebaseSummary(result), action).then(choice => {
+      if (choice !== action) return;
+      this.navigation++;
+      void this.enqueue(() => this.switchBase(service, result.previous.base, result.previous.label, { id: result.session.id, base: result.session.base }, true));
+    });
+  }
+  private rebaseSummary(result: RebaseResult): string {
+    return '已切换基点到 ' + result.session.base.slice(0, 8) + '：已审 ' + result.reviewed + ' 个文件' + (result.inherited ? '（其中 ' + result.inherited + ' 个沿用切换前的已审）' : '') +
+      '，需复审 ' + result.changed + ' 个，待审 ' + result.pending + ' 个。' +
+      (result.comments ? '评论 ' + result.comments + ' 条全部保留' + (result.unplaced ? '，其中 ' + result.unplaced + ' 条代码位置待确认' : '') + '。' : '');
   }
   private async fromCommit(sourceControl: unknown, historyItem: unknown): Promise<void> {
     if (!vscode.workspace.isTrusted) throw new Error('请先信任此工作区，再创建审阅');
@@ -732,8 +777,22 @@ export class ReviewExtension implements vscode.Disposable {
     if (!previous) { void vscode.window.showInformationMessage('此文件还没有已审快照'); return; }
     const sides = (['right', 'left'] as const).filter(side => snapshotId(previous[side]) !== snapshotId(selected.pair[side]));
     if (!sides.length) { void vscode.window.showInformationMessage('上次审阅后文件没有变化'); return; }
-    const choice = sides.length === 1 ? sides[0] : (await vscode.window.showQuickPick(sides.map(side => ({ label: side === 'right' ? '工作区的变化' : '基点的变化', side })), { title: '查看哪一侧的变化' }))?.side;
-    if (choice) await this.showDiff(selected, { left: previous[choice], right: selected.pair[choice] }, '上次已审 → 现在', false, service, current);
+    // After a base switch, replaying the reviewed change onto the new base leaves only what differs from it.
+    const replayed = sides.includes('left') ? replay(previous, selected.pair.left) : undefined;
+    const options = [
+      ...(replayed ? [{ label: '与上次已审改动的差别', description: '把上次审过的改动放到新基点上，再与现在对比', side: 'replay' as const }] : []),
+      ...sides.map(side => ({ label: side === 'right' ? '工作区的变化' : '基点的变化', description: side === 'left' && replayed ? '新旧基点之间的改动，不属于本分支' : undefined, side }))
+    ];
+    const choice = options.length === 1 ? options[0].side : (await vscode.window.showQuickPick(options, { title: '查看哪一种变化' }))?.side;
+    if (!choice || !current()) return;
+    if (choice === 'replay' && replayed) {
+      const mode = selected.pair.right.mode === '000000' ? '100644' : selected.pair.right.mode;
+      const left: Snapshot = { mode, data: Buffer.from(replayed.lines.join('\n')) };
+      if (replayed.conflicts) void vscode.window.showInformationMessage(replayed.conflicts + ' 处改动与新基点的改动重叠，左侧这些位置显示新基点的内容，请重点核对。');
+      await this.showDiff(selected, { left, right: selected.pair.right }, '上次已审（放到新基点）→ 现在', false, service, current);
+      return;
+    }
+    if (choice !== 'replay') await this.showDiff(selected, { left: previous[choice], right: selected.pair[choice] }, '上次已审 → 现在', false, service, current);
   }
   private async openDirectory(node?: TreeNode, current = this.navigationGuard()): Promise<void> {
     if (!current()) return;

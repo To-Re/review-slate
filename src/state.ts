@@ -180,6 +180,31 @@ export class ReviewState {
       await saveJson(this.catalogFile(), catalog);
     });
   }
+  /**
+   * Switch an active CR to another base in one catalog replacement. Reviewed records, snapshots and
+   * comments are left as they are, so switching back restores the previous comparison exactly.
+   */
+  async rebase(id: string, base: string, label: string, branch: ReviewBranch, expected: string): Promise<Session> {
+    if (!isHash(id) || !isCommit(base) || !isCommit(expected)) throw new Error('请先选择一个有效提交');
+    if (!validBranch(branch) || branch.key.startsWith('legacy:')) throw new Error('当前分支无效');
+    await this.prepare();
+    return locked(this.repositoryDirectory, async () => {
+      await this.assertRetained(id);
+      const catalog = await this.catalog(), session = catalog?.sessions.find(item => item.id === id);
+      if (!catalog || !session || session.deletedAt) throw new Error('这条 CR 已归档或不存在，请刷新');
+      if (session.branch!.key !== branch.key || catalog.activeByBranch[branch.key] !== id) throw new Error('分支或当前 CR 已改变，请刷新后重新切换基点');
+      if (session.base !== expected) throw new Error('这条 CR 的基点已在其他窗口切换，请刷新后重试');
+      if (base === session.base) throw new Error('新基点与当前基点相同，未切换');
+      const other = catalog.sessions.find(item => item.id !== id && !item.deletedAt && item.branch!.key === branch.key && item.base === base);
+      if (other) throw new Error('此分支已有以该提交为基点的 CR（' + other.label + '），请在审阅记录中打开它，或先归档它再切换');
+      // Fail before switching if the kept records cannot be read back.
+      await this.records(session);
+      session.base = base; session.label = label; session.lastUsedAt = new Date().toISOString();
+      validateCatalog(catalog);
+      await saveJson(this.catalogFile(), catalog);
+      return { ...session };
+    });
+  }
   async setDeleted(id: string, deleted: boolean): Promise<Session> {
     await this.prepare();
     return locked(this.repositoryDirectory, async () => {

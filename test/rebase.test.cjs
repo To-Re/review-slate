@@ -1,0 +1,286 @@
+const { test } = require('node:test'), assert = require('node:assert/strict');
+const fs = require('node:fs/promises'), path = require('node:path'), Module = require('node:module');
+const { fixture } = require('./fixtures.cjs');
+const { diffLines, replay, sameChange, textLines } = require('../dist/rebase');
+const { GitRepository } = require('../dist/git'), { ReviewService } = require('../dist/review');
+const { anchorFor, locate } = require('../dist/anchors');
+const { hash } = require('../dist/model');
+
+const text = (value, mode = '100644') => ({ mode, data: Buffer.from(value) });
+const absent = () => ({ mode: '000000', data: Buffer.alloc(0) });
+const lines = (prefix, count) => Array.from({ length: count }, (_, index) => prefix + index).join('\n') + '\n';
+const swap = (value, from, to) => { assert.ok(value.includes(from), from); return value.replace(from, to); };
+
+test('行级比较：前后缀裁剪、滑动归一和超出工作量时放弃', () => {
+  assert.deepEqual(diffLines(['a', 'b', 'c'], ['a', 'x', 'c']), [{ aStart: 1, aEnd: 2, bStart: 1, bEnd: 2 }]);
+  // The same inserted line among repeats is placed at its earliest position.
+  assert.deepEqual(diffLines(['a', 'x', 'x', 'b'], ['a', 'x', 'x', 'x', 'b']), [{ aStart: 1, aEnd: 1, bStart: 1, bEnd: 2 }]);
+  assert.deepEqual(diffLines([], ['a']), [{ aStart: 0, aEnd: 0, bStart: 0, bEnd: 1 }]);
+  assert.deepEqual(diffLines(['a'], ['a']), []);
+  const many = Array.from({ length: 20000 }, (_, index) => 'l' + index), rewritten = many.map((line, index) => index % 3 ? line : line + '!');
+  const started = Date.now();
+  assert.equal(diffLines(many, rewritten), undefined, 'a large rewrite is not compared');
+  assert.ok(Date.now() - started < 5000);
+  assert.equal(textLines(text('a\0b')), undefined); assert.equal(textLines({ mode: '100644', data: Buffer.from([0xff, 0xfe]) }), undefined);
+  assert.equal(textLines(text('target', '120000')), undefined); assert.deepEqual(textLines(absent()), []);
+});
+
+test('改动等价：忽略行号与上下文，改动内容、增减块和模式变化都要一致', () => {
+  const base = lines('line ', 40), reviewed = swap(base, 'line 20\n', 'line 20 mine\n');
+  const moved = 'head 1\nhead 2\n' + swap(base, 'line 5\n', 'line 5 upstream\n');
+  const pair = (left, right) => ({ left: text(left), right: text(right) });
+  assert.ok(sameChange(pair(base, reviewed), pair(moved, swap(moved, 'line 20\n', 'line 20 mine\n'))), 'line offsets');
+  const adjacent = swap(base, 'line 21\n', 'line 21 upstream\n');
+  assert.ok(sameChange(pair(base, reviewed), pair(adjacent, swap(adjacent, 'line 20\n', 'line 20 mine\n'))), 'changed context');
+  assert.ok(!sameChange(pair(base, reviewed), pair(moved, swap(moved, 'line 20\n', 'line 20 other\n'))), 'edited hunk');
+  assert.ok(!sameChange(pair(base, reviewed), pair(moved, swap(swap(moved, 'line 20\n', 'line 20 mine\n'), 'line 30\n', 'line 30 new\n'))), 'extra hunk');
+  assert.ok(!sameChange(pair(base, reviewed), pair(moved, moved + 'x\n')), 'hunk dropped and another added');
+  // Both sides appended at the end: the reviewed hunk is the same, although a replay conflicts.
+  const list = '# list\n- one\n', upstream = list + '- upstream\n';
+  assert.ok(sameChange(pair(list, list + '- mine\n'), pair(upstream, upstream + '- mine\n')));
+  assert.equal(replay(pair(list, list + '- mine\n'), text(upstream)).conflicts, 1);
+  // Mode-only review stays valid when the base content changed; a different mode change does not.
+  assert.ok(sameChange({ left: text(base), right: text(base, '100755') }, { left: text(moved), right: text(moved, '100755') }));
+  assert.ok(!sameChange({ left: text(base), right: text(base, '100755') }, { left: text(moved), right: text(moved) }));
+  assert.ok(!sameChange({ left: absent(), right: text('new\n') }, { left: text('upstream\n'), right: text('new\n') }), 'upstream added the same path');
+  assert.ok(!sameChange({ left: absent(), right: text('new\n') }, { left: absent(), right: text('newer\n') }));
+  const binary = (value, mode) => ({ mode: mode || '100644', data: Buffer.from([0, ...Buffer.from(value)]) });
+  assert.ok(!sameChange({ left: binary('a'), right: binary('b') }, { left: binary('c'), right: binary('b') }), 'binary content is never inherited');
+});
+
+test('重放：把已审改动放到新基点；同一处被新基点改过时显示新基点并计数', () => {
+  const base = lines('c', 10), reviewed = swap(base, 'c5\n', 'c5 mine\n');
+  const clean = replay({ left: text(base), right: text(reviewed) }, text('top\n' + base));
+  assert.equal(clean.conflicts, 0); assert.equal(clean.lines.join('\n'), 'top\n' + reviewed);
+  const upstream = swap(base, 'c5\n', 'c5 upstream\n'), overlapped = replay({ left: text(base), right: text(reviewed) }, text(upstream));
+  assert.equal(overlapped.conflicts, 1); assert.equal(overlapped.lines.join('\n'), upstream);
+  assert.equal(replay({ left: text(base), right: text(reviewed) }, text(reviewed)).conflicts, 0, 'upstream already has the same change');
+  const big = lines('b', 300000), changed = swap(big, 'b150000\n', 'b150000 mine\n');
+  assert.equal(replay({ left: text(big), right: text(changed) }, text('top\n' + big)).lines.length, 300002, 'large files do not exhaust the call stack');
+  assert.equal(replay({ left: text(base), right: binaryLike() }, text(base)), undefined);
+  function binaryLike() { return { mode: '100644', data: Buffer.from([0, 1, 2]) }; }
+});
+
+/**
+ * Feature branch reviewed at base M0; upstream adds commits; the feature branch is rebased onto the
+ * new upstream with one conflict resolved by hand. All repositories are temporary and synthetic.
+ */
+async function rebased(t) {
+  const f = await fixture(t, {
+    'src/keep.txt': lines('k', 10), 'src/shared.txt': lines('s', 40), 'src/conflict.txt': lines('c', 10),
+    'src/upstream.txt': 'u\n', 'docs/list.md': '# list\n- one\n'
+  });
+  const files = {
+    keep: swap(lines('k', 10), 'k3\n', 'k3 feature\n'), shared: swap(lines('s', 40), 's10\n', 's10 feature\n'),
+    conflict: swap(lines('c', 10), 'c5\n', 'c5 feature\n'), list: '# list\n- one\n- feature\n', added: 'added\n'
+  };
+  await f.write('src/keep.txt', files.keep); await f.write('src/shared.txt', files.shared); await f.write('src/conflict.txt', files.conflict);
+  await f.write('docs/list.md', files.list); await f.write('src/added.txt', files.added);
+  f.git('add', '-A'); f.git('commit', '-qm', 'feature work');
+  await f.service.choose(await f.repo.forkPoint('main'), 'main 的分叉基点');
+  await f.mark(f.service.view.files.map(file => file.path));
+  const session = f.service.view.session;
+  await f.service.add(f.service.selection('src/keep.txt'), '文件评论');
+  const shared = f.service.selection('src/shared.txt'), conflict = f.service.selection('src/conflict.txt');
+  await f.service.add(shared, '跟随行号', anchorFor(shared.pair.right, 'right', 10, 10));
+  await f.service.add(conflict, '冲突处', anchorFor(conflict.pair.right, 'right', 5, 5));
+  // Upstream moves on.
+  f.git('switch', '-q', 'main');
+  const upstream = { shared: 'h0\nh1\n' + swap(lines('s', 40), 's30\n', 's30 upstream\n'), conflict: swap(lines('c', 10), 'c5\n', 'c5 upstream\n'), list: '# list\n- one\n- upstream\n' };
+  await f.write('src/shared.txt', upstream.shared); await f.write('src/conflict.txt', upstream.conflict);
+  await f.write('src/upstream.txt', 'u2\n'); await f.write('docs/list.md', upstream.list);
+  f.git('add', '-A'); f.git('commit', '-qm', 'upstream work');
+  const newBase = f.git('rev-parse', 'HEAD');
+  // The feature branch after `git rebase main`, with the conflict in src/conflict.txt resolved by hand.
+  f.git('switch', '-qC', 'feature', 'main');
+  await f.write('src/keep.txt', files.keep); await f.write('src/shared.txt', swap(upstream.shared, 's10\n', 's10 feature\n'));
+  await f.write('src/conflict.txt', swap(upstream.conflict, 'c5 upstream\n', 'c5 feature + upstream\n'));
+  await f.write('docs/list.md', upstream.list + '- feature\n'); await f.write('src/added.txt', files.added);
+  f.git('add', '-A'); f.git('commit', '-qm', 'feature work (rebased)');
+  await f.service.refresh();
+  const catalog = path.join(f.storage, hash(f.root), 'reviews.json'), state = path.join(f.storage, hash(f.root), session.id, 'state.json');
+  return { ...f, session, oldBase: session.base, newBase, catalog, state };
+}
+const row = (f, file) => f.service.view.files.find(item => item.path === file);
+
+test('切换基点：同一条 CR 沿用已审和评论，只把真正变化的文件标为需复审', async t => {
+  const f = await rebased(t);
+  // Before switching, upstream work shows up and the shared file looks changed.
+  assert.ok(row(f, 'src/upstream.txt'), 'upstream changes appear while the old base is kept');
+  assert.equal(row(f, 'src/shared.txt').status, 'changed');
+  const records = await fs.readFile(f.state), stale = f.service.selection('src/keep.txt');
+  const comments = f.service.view.notes.comments.map(comment => comment.id).sort();
+  const result = await f.service.rebase(f.newBase, 'main 的分叉基点', { session: f.session.id, base: f.oldBase });
+  assert.equal(f.service.view.session.id, f.session.id); assert.equal(f.service.view.session.base, f.newBase);
+  assert.equal(row(f, 'src/upstream.txt'), undefined, 'upstream-only files leave the diff');
+  assert.deepEqual(['src/keep.txt', 'src/added.txt'].map(file => [row(f, file).status, !!row(f, file).inherited]), [['reviewed', false], ['reviewed', false]]);
+  assert.deepEqual(['src/shared.txt', 'docs/list.md'].map(file => [row(f, file).status, row(f, file).inherited]), [['reviewed', true], ['reviewed', true]]);
+  assert.equal(row(f, 'src/conflict.txt').status, 'changed'); assert.equal(row(f, 'src/conflict.txt').rebased, true);
+  assert.deepEqual({ ...result, session: undefined }, { session: undefined, previous: { base: f.oldBase, label: 'main 的分叉基点' }, reviewed: 4, inherited: 2, changed: 1, pending: 0, comments: 3, unplaced: 1 });
+  assert.deepEqual(f.service.view.notes.comments.map(comment => comment.id).sort(), comments, 'comments keep their CR');
+  const where = body => { const comment = f.service.view.notes.comments.find(item => item.body === body); return locate(comment.anchor, row(f, comment.path)); };
+  assert.deepEqual(where('跟随行号'), { kind: 'moved', start: 12, end: 12 });
+  assert.equal(where('冲突处').kind, 'changed');
+  assert.deepEqual(await fs.readFile(f.state), records, 'reviewed records are not rewritten');
+  assert.equal(JSON.parse(await fs.readFile(f.catalog + '.bak', 'utf8')).sessions[0].base, f.oldBase, 'the previous catalog is the backup');
+  const review = JSON.parse(await fs.readFile(f.service.comments.reviewFile(f.service.view.session), 'utf8'));
+  assert.equal(review.base, f.newBase, 'the Agent handoff names the new base');
+  // A page opened under the old base cannot write to the switched CR.
+  await assert.rejects(f.service.add(stale, '旧页面'), /基点已切换/);
+  // The replayed reviewed change differs from the current file only in the hand-resolved line.
+  const previous = await f.service.previous('src/conflict.txt'), current = row(f, 'src/conflict.txt');
+  const replayed = replay(previous, current.left);
+  assert.equal(replayed.conflicts, 1);
+  assert.deepEqual(diffLines(replayed.lines, current.right.data.toString().split('\n')), [{ aStart: 5, aEnd: 6, bStart: 5, bEnd: 6 }]);
+  // The inheritance is derived from stored data, so a new process sees the same state.
+  const reopened = new ReviewService(await GitRepository.open(f.root), f.storage); await reopened.start();
+  assert.deepEqual(reopened.view.files.map(file => [file.path, file.status, !!file.inherited]), f.service.view.files.map(file => [file.path, file.status, !!file.inherited]));
+  // Marking after the switch records the new pair; switching back restores the old base and leaves records otherwise intact.
+  await f.mark(['src/conflict.txt']); assert.equal(row(f, 'src/conflict.txt').status, 'reviewed'); assert.equal(row(f, 'src/conflict.txt').rebased, undefined);
+  await f.service.rebase(f.oldBase, 'main 的分叉基点', { session: f.session.id, base: f.newBase });
+  assert.equal(f.service.view.session.id, f.session.id); assert.equal(f.service.view.session.base, f.oldBase);
+  assert.equal(row(f, 'src/keep.txt').status, 'reviewed');
+});
+
+test('切换失败不落盘：相同基点、目标已被占用、扫描或快照失败、陈旧窗口和归档', async t => {
+  const f = await rebased(t), expected = { session: f.session.id, base: f.oldBase };
+  const before = await fs.readFile(f.catalog);
+  const unchanged = async () => { assert.deepEqual(await fs.readFile(f.catalog), before); await f.service.refresh(); assert.equal(f.service.view.session.base, f.oldBase); };
+  await assert.rejects(f.service.rebase(f.oldBase, 'same', expected), /相同/); await unchanged();
+  await assert.rejects(f.service.rebase('refs/heads/missing', 'missing', expected), /Git 读取失败/); await unchanged();
+  await assert.rejects(f.service.rebase(f.newBase, 'x', { ...expected, base: f.newBase }), /已改变/); await unchanged();
+  const scan = f.repo.scan;
+  f.repo.scan = async () => { throw new Error('模拟扫描失败'); };
+  try { await assert.rejects(f.service.rebase(f.newBase, 'x', expected), /模拟扫描失败/); } finally { f.repo.scan = scan; }
+  await unchanged();
+  // Another window switched the same CR first.
+  const other = new ReviewService(await GitRepository.open(f.root), f.storage); await other.start();
+  await other.rebase(f.newBase, 'other window', expected);
+  await assert.rejects(f.service.rebase(f.newBase, 'x', expected), /基点已切换|已改变/);
+  await assert.rejects(f.service.state.rebase(f.session.id, f.oldBase, 'x', f.session.branch, f.oldBase), /其他窗口/);
+  await other.rebase(f.oldBase, 'main 的分叉基点', { session: f.session.id, base: f.newBase }); await f.service.refresh();
+  // Another CR of this branch already uses the target base.
+  await f.service.choose(f.newBase, '另一轮'); const second = f.service.view.session.id;
+  await f.service.openReview(f.session.id); const occupied = await fs.readFile(f.catalog);
+  await assert.rejects(f.service.rebase(f.newBase, 'x', expected), /已有以该提交为基点的 CR（另一轮）/);
+  assert.deepEqual(await fs.readFile(f.catalog), occupied); assert.notEqual(second, f.session.id);
+  // A damaged snapshot stops the switch before anything is saved.
+  const blobs = path.join(f.storage, hash(f.root), f.session.id, 'blobs'), blob = (await fs.readdir(blobs))[0];
+  const data = await fs.readFile(path.join(blobs, blob)); await fs.writeFile(path.join(blobs, blob), 'damaged');
+  await assert.rejects(f.service.rebase(f.newBase, 'x', expected));
+  assert.deepEqual(await fs.readFile(f.catalog), occupied); await fs.writeFile(path.join(blobs, blob), data);
+  await f.service.deleteReview(f.session.id, true);
+  await assert.rejects(f.service.rebase(f.newBase, 'x', expected), /已改变/);
+  await assert.rejects(f.service.state.rebase(f.session.id, f.newBase, 'x', f.session.branch, f.oldBase), /已归档/);
+});
+
+test('旧基点读取失败（如差异超限）时仍能切走，树保留对比起点；切换后刷新失败会说明已切换', async t => {
+  const f = await rebased(t), scan = f.repo.scan.bind(f.repo);
+  f.repo.scan = async (base, ...rest) => { if (base === f.oldBase) throw new Error('本次差异超过 80 MiB，请选择更近的基点'); return scan(base, ...rest); };
+  await assert.rejects(f.service.refresh(), /80 MiB/);
+  assert.equal(f.service.view.session.id, f.session.id, 'the failed view still names its CR');
+  const { ReviewTree } = loadTree();
+  const tree = new ReviewTree(); tree.render(f.service.view);
+  assert.deepEqual(tree.nodes.map(node => node.kind), ['message', 'base']); assert.equal(tree.nodes[0].retry, true);
+  const result = await f.service.rebase(f.newBase, 'main 的分叉基点', { session: f.session.id, base: f.oldBase });
+  assert.equal(f.service.view.error, undefined); assert.equal(result.inherited, 2);
+  // The switch is saved even if the following refresh fails, and the error says so.
+  f.repo.scan = scan;
+  const refresh = f.service.refresh.bind(f.service); let calls = 0;
+  f.service.refresh = async () => { if (++calls === 1) throw new Error('模拟读取失败'); return refresh(); };
+  await assert.rejects(f.service.rebase(f.oldBase, 'back', { session: f.session.id, base: f.newBase }), /已切换到新基点 \w{8}，但刷新失败：模拟读取失败/);
+  assert.equal((await f.service.state.active(f.session.branch)).base, f.oldBase);
+});
+function loadTree() {
+  const mock = { EventEmitter: Emitter, ThemeColor: class {}, ThemeIcon: class { static File = {}; }, TreeItem: class {},
+    TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 }, TreeItemCheckboxState: { Checked: 1, Unchecked: 0 },
+    Uri: { from: value => ({ ...value, toString: () => value.scheme + '://' + value.authority + value.path }) } };
+  delete require.cache[require.resolve('../dist/tree')];
+  const previous = Module._load;
+  Module._load = function (id, ...args) { return id === 'vscode' ? mock : previous.call(this, id, ...args); };
+  try { return require('../dist/tree'); } finally { Module._load = previous; }
+}
+
+const disposable = () => ({ dispose() {} });
+class Emitter { listeners = []; event = fn => { this.listeners.push(fn); return disposable(); }; fire(value) { this.listeners.forEach(fn => fn(value)); } dispose() {} }
+function load(mock) {
+  for (const file of ['extension', 'tree', 'history', 'settings', 'panel', 'commit-picker']) delete require.cache[require.resolve('../dist/' + file)];
+  const previous = Module._load;
+  Module._load = function (id, ...args) { return id === 'vscode' ? mock : previous.call(this, id, ...args); };
+  try { return require('../dist/extension'); } finally { Module._load = previous; }
+}
+
+test('编辑器入口：点击对比起点切换基点、来源分支排前、摘要与撤销、增量视图和旧页面', async t => {
+  const f = await rebased(t), calls = [], errors = [], infos = [];
+  let provider, editor, pick, input, answer;
+  const memory = () => { const map = new Map(); return { get: key => map.get(key), update: async (key, value) => { map.set(key, value); } }; };
+  const mock = {
+    EventEmitter: Emitter, ThemeColor: class { constructor(id) { this.id = id; } }, ThemeIcon: class { static File = {}; constructor(id) { this.id = id; } },
+    TreeItem: class { constructor(label, state) { this.label = label; this.collapsibleState = state; } },
+    TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 }, TreeItemCheckboxState: { Checked: 1, Unchecked: 0 },
+    Uri: { file: fsPath => ({ fsPath, scheme: 'file', toString: () => fsPath }), from: value => ({ ...value, toString: () => value.scheme + '://' + value.authority + value.path }) },
+    Range: class {}, ExtensionMode: { Test: 3 }, extensions: { getExtension: () => undefined },
+    env: { clipboard: { writeText: async () => {} } },
+    workspace: { isTrusted: true, textDocuments: [], workspaceFolders: [{ uri: { fsPath: f.root } }],
+      registerTextDocumentContentProvider: (_scheme, value) => { provider = value; return disposable(); },
+      onDidSaveTextDocument: disposable, onDidChangeTextDocument: disposable, onDidCloseTextDocument: disposable },
+    window: {
+      createTreeView: () => ({ ...disposable(), visible: false, selection: [], onDidChangeVisibility: disposable, onDidChangeCheckboxState: disposable, reveal: async () => {} }),
+      registerFileDecorationProvider: disposable, registerWebviewViewProvider: disposable, onDidChangeActiveTextEditor: disposable,
+      showErrorMessage: async text => { errors.push(text); }, showInformationMessage: async (text, ...actions) => { infos.push([text, actions]); return answer?.(text, actions); },
+      showQuickPick: async (items, options) => pick?.(items, options), showInputBox: async options => input?.(options),
+      get activeTextEditor() { return editor; }
+    },
+    commands: { registerCommand: (name, handler) => { commands.set(name, handler); return disposable(); }, executeCommand: async (...args) => { calls.push(args); } }
+  };
+  const commands = new Map(), { ReviewExtension } = load(mock);
+  const context = { extensionPath: path.resolve(__dirname, '..'), globalStorageUri: { fsPath: f.storage }, workspaceState: memory(), globalState: memory() };
+  const app = new ReviewExtension(context); t.after(() => app.dispose()); await app.ready; await app.whenIdle();
+  const manifest = require('../package.json');
+  assert.ok(manifest.contributes.commands.some(item => item.command === 'codeReview.rebase'));
+  assert.ok(manifest.contributes.menus['view/item/context'].some(item => item.command === 'codeReview.rebase' && /comparisonBase/.test(item.when)));
+  const base = app.tree.getTreeItem(app.tree.nodes[0]);
+  assert.equal(base.command.command, 'codeReview.rebase'); assert.match(base.tooltip, /已审和评论沿用/);
+  // Open a full Diff under the old base; it must not stay a comment target after the switch.
+  const node = () => app.tree.nodes.flatMap(function all(item) { return [item, ...(item.children || []).flatMap(all)]; }).find(item => item.path === 'src/conflict.txt');
+  await commands.get('codeReview.open')(node()); await app.whenIdle();
+  const oldDiff = calls.findLast(call => call[0] === 'vscode.diff');
+  let options;
+  pick = (items, value) => { options = { items, value }; return items[0]; };
+  await commands.get('codeReview.rebase')(); await app.whenIdle();
+  assert.equal(options.value.title, '切换当前 CR 的基点');
+  assert.equal(options.items[0].source.ref, 'refs/heads/main'); assert.equal(options.items[0].description, '当前 CR 的来源');
+  assert.ok(!options.items.some(item => item.source?.ref === 'refs/heads/feature'), 'the reviewed branch itself is not offered');
+  assert.ok(options.items.at(-1).enterReference && options.items.at(-2).chooseCommit);
+  assert.equal(app.service.view.session.id, f.session.id); assert.equal(app.service.view.session.base, f.newBase);
+  const [summary, actions] = infos.at(-1);
+  assert.match(summary, /已审 4 个文件（其中 2 个沿用切换前的已审），需复审 1 个，待审 0 个。评论 3 条全部保留，其中 1 条代码位置待确认/);
+  assert.deepEqual(actions, ['撤销切换']);
+  const file = app.tree.getTreeItem(node());
+  assert.match(file.description, /^需复审/); assert.match(file.tooltip, /与上次已审改动的差别/);
+  const shared = app.tree.nodes.flatMap(function all(item) { return [item, ...(item.children || []).flatMap(all)]; }).find(item => item.path === 'src/shared.txt');
+  assert.match(app.tree.getTreeItem(shared).description, /沿用已审/);
+  // The stale Diff no longer accepts code comments.
+  editor = { document: { uri: oldDiff[1], isDirty: false }, selection: { isEmpty: false, start: { line: 5 }, end: { line: 5, character: 3 } } };
+  await commands.get('codeReview.commentSelection')(); await app.whenIdle();
+  assert.match(errors.at(-1), /完整 Diff 中选中代码/); editor = undefined;
+  // Only the hand-resolved line differs from the replayed reviewed change.
+  pick = (items, value) => { options = { items, value }; return items.find(item => item.side === 'replay'); };
+  await commands.get('codeReview.since')(node()); await app.whenIdle();
+  assert.deepEqual(options.items.map(item => item.side), ['replay', 'right', 'left']);
+  const diff = calls.findLast(call => call[0] === 'vscode.diff');
+  assert.match(diff[3], /上次已审（放到新基点）/);
+  assert.match(provider.provideTextDocumentContent(diff[1]), /c5 upstream/); assert.match(provider.provideTextDocumentContent(diff[2]), /c5 feature \+ upstream/);
+  assert.match(infos.at(-1)[0], /1 处改动与新基点的改动重叠/);
+  // A typed reference uses the commit it names; undo returns to the previous base.
+  pick = items => items.find(item => item.enterReference); input = () => 'main~1';
+  answer = (_text, actions) => actions[0];
+  await commands.get('codeReview.rebase')(); await app.whenIdle(); await new Promise(resolve => setImmediate(resolve)); await app.whenIdle();
+  assert.equal(app.service.view.session.base, f.newBase, 'undo returned to the base before this switch');
+  assert.match(infos.at(-1)[0], /已切回原基点/);
+  assert.equal(errors.length, 1);
+  answer = undefined;
+  // Same base: nothing to do.
+  pick = items => items[0]; await commands.get('codeReview.rebase')(); await app.whenIdle();
+  assert.match(infos.at(-1)[0], /相同/);
+});

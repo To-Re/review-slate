@@ -25,6 +25,10 @@ export interface ReviewFile extends Pair {
   commentOnly: boolean;
   deletedOnly?: boolean;
   error?: string;
+  /** Base side differs from the last reviewed pair: the CR's base was switched after that review. */
+  rebased?: boolean;
+  /** Reviewed because the change matches the one reviewed under the previous base. Computed, never stored. */
+  inherited?: boolean;
 }
 export interface ReviewBranch { key: string; label: string }
 export interface Session {
