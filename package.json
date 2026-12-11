@@ -186,6 +186,11 @@
         "icon": "$(git-commit)"
       },
       {
+        "command": "codeReview.rebaseFromCommit",
+        "title": "ReviewSlate：切换当前 CR 的基点到此提交",
+        "icon": "$(git-compare)"
+      },
+      {
         "command": "codeReview.filter",
         "title": "ReviewSlate：筛选变更文件",
         "icon": "$(filter)"
@@ -348,11 +353,20 @@
           "command": "codeReview.fromCommit",
           "when": "scmProvider == git && !listMultiSelection",
           "group": "5_compare@4"
+        },
+        {
+          "command": "codeReview.rebaseFromCommit",
+          "when": "scmProvider == git && !listMultiSelection",
+          "group": "5_compare@5"
         }
       ],
       "commandPalette": [
         {
           "command": "codeReview.fromCommit",
+          "when": "false"
+        },
+        {
+          "command": "codeReview.rebaseFromCommit",
           "when": "false"
         },
         {

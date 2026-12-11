@@ -117,6 +117,8 @@ export class ReviewExtension implements vscode.Disposable {
     }
     this.listeners.push(vscode.commands.registerCommand('codeReview.fromCommit', (sourceControl: unknown, commit: unknown) =>
       { this.navigation++; return this.enqueue(() => this.fromCommit(sourceControl, commit)); }));
+    this.listeners.push(vscode.commands.registerCommand('codeReview.rebaseFromCommit', (sourceControl: unknown, commit: unknown) =>
+      { this.navigation++; return this.enqueue(() => this.rebaseFromCommit(sourceControl, commit)); }));
     for (const action of ['openReview', 'deleteReview', 'restoreReview', 'purgeReview'] as const) {
       this.listeners.push(vscode.commands.registerCommand('codeReview.' + action, (node?: HistoryNode) => { this.navigation++; return this.enqueue(async () => {
         if (action === 'openReview' && node?.review && node.root && node.root !== this.service?.repo.root) {
@@ -584,23 +586,47 @@ export class ReviewExtension implements vscode.Disposable {
       '，需复审 ' + result.changed + ' 个，待审 ' + result.pending + ' 个。' +
       (result.comments ? '评论 ' + result.comments + ' 条全部保留' + (result.unplaced ? '，其中 ' + result.unplaced + ' 条代码位置待确认' : '') + '。' : '');
   }
-  private async fromCommit(sourceControl: unknown, historyItem: unknown): Promise<void> {
-    if (!vscode.workspace.isTrusted) throw new Error('请先信任此工作区，再创建审阅');
+  /** The repository and commit of a Git graph context menu, checked before any Git call uses them. */
+  private async graphCommit(sourceControl: unknown, historyItem: unknown, title: string): Promise<{ selected: GitRepository; commit: string }> {
     const source = sourceControl as { id?: string; rootUri?: { scheme?: string; fsPath?: string } } | undefined;
     const item = historyItem as { id?: string } | undefined;
     const root = source?.rootUri?.fsPath, commit = item?.id;
     if (source?.id !== 'git' || !root || !path.isAbsolute(root) ||
         !['file', 'vscode-remote'].includes(source.rootUri?.scheme || '') || typeof commit !== 'string' || !isCommit(commit)) {
-      throw new Error('请在 Git 图形中右键一个真实提交，再选择“ReviewSlate：以此提交为基点新建审阅”');
+      throw new Error('请在 Git 图形中右键一个真实提交，再选择“' + title + '”');
     }
     const selected = await GitRepository.open(root);
     if (!(await this.repositories()).some(repo => repo.root === selected.root)) throw new Error('该提交所属仓库不在当前工作区，请先打开它');
+    return { selected, commit };
+  }
+  private async fromCommit(sourceControl: unknown, historyItem: unknown): Promise<void> {
+    if (!vscode.workspace.isTrusted) throw new Error('请先信任此工作区，再创建审阅');
+    const { selected, commit } = await this.graphCommit(sourceControl, historyItem, 'ReviewSlate：以此提交为基点新建审阅');
     const base = await selected.resolve(commit);
     const service = this.service?.repo.root === selected.root ? this.service : new ReviewService(selected, this.context.globalStorageUri.fsPath);
     if (service !== this.service) await service.start(this.context.globalState.get<LegacyComparison>('comparison:' + hash(selected.root)));
     await service.choose(base, 'Git 图形选中的提交');
     await this.adopt(service);
     await vscode.commands.executeCommand('codeReview.files.focus');
+  }
+  /** Git graph entry: move the current CR of the commit's repository to that commit, keeping its progress. */
+  private async rebaseFromCommit(sourceControl: unknown, historyItem: unknown): Promise<void> {
+    if (!vscode.workspace.isTrusted) throw new Error('请先信任此工作区，再切换基点');
+    const { selected, commit } = await this.graphCommit(sourceControl, historyItem, 'ReviewSlate：切换当前 CR 的基点到此提交');
+    let service = this.service?.repo.root === selected.root ? this.service : undefined;
+    if (!service) {
+      service = new ReviewService(selected, this.context.globalStorageUri.fsPath);
+      // A CR whose old base cannot be read, e.g. over the size limit, can still be moved away from it.
+      try { await service.start(this.context.globalState.get<LegacyComparison>('comparison:' + hash(selected.root))); }
+      catch (error) { if (!service.view.session) throw error; }
+    }
+    const session = service.view.session;
+    if (!session) throw new Error('该仓库当前分支还没有 CR，请先新建审阅');
+    const base = await selected.resolve(commit);
+    if (service !== this.service) await this.adopt(service);
+    await vscode.commands.executeCommand('codeReview.files.focus');
+    if (base === session.base) { void vscode.window.showInformationMessage('新基点与当前基点相同，未切换。'); return; }
+    await this.switchBase(service, base, 'Git 图形选中的提交', session);
   }
   private async newFromCommit(): Promise<void> {
     if (!vscode.workspace.isTrusted) throw new Error('请先信任此工作区，再创建审阅');
