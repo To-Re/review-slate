@@ -613,20 +613,31 @@ export class ReviewExtension implements vscode.Disposable {
   private async rebaseFromCommit(sourceControl: unknown, historyItem: unknown): Promise<void> {
     if (!vscode.workspace.isTrusted) throw new Error('请先信任此工作区，再切换基点');
     const { selected, commit } = await this.graphCommit(sourceControl, historyItem, 'ReviewSlate：切换当前 CR 的基点到此提交');
-    let service = this.service?.repo.root === selected.root ? this.service : undefined;
-    if (!service) {
-      service = new ReviewService(selected, this.context.globalStorageUri.fsPath);
-      // A CR whose old base cannot be read, e.g. over the size limit, can still be moved away from it.
-      try { await service.start(this.context.globalState.get<LegacyComparison>('comparison:' + hash(selected.root))); }
-      catch (error) { if (!service.view.session) throw error; }
-    }
+    const current = this.service?.repo.root === selected.root ? this.service : undefined;
+    const service = current || new ReviewService(selected, this.context.globalStorageUri.fsPath);
+    // The tree is often hidden while the Git graph is in use, so its view may predate a branch switch: read
+    // the current branch's CR now. A CR whose old base cannot be read, e.g. over the size limit, can still be moved.
+    try { if (current) await service.refresh(); else await service.start(this.context.globalState.get<LegacyComparison>('comparison:' + hash(selected.root))); }
+    catch (error) { if (!service.view.session) throw error; }
     const session = service.view.session;
     if (!session) throw new Error('该仓库当前分支还没有 CR，请先新建审阅');
-    const base = await selected.resolve(commit);
+    let base = await selected.resolve(commit), label = 'Git 图形选中的提交';
     if (service !== this.service) await this.adopt(service);
     await vscode.commands.executeCommand('codeReview.files.focus');
+    if (base !== session.base) {
+      // The graph also lists upstream commits the branch does not contain yet; their changes would show reversed.
+      const fork = await selected.forkPoint(base).catch(() => undefined);
+      if (fork !== base) {
+        const keep = '仍以此提交为基点', useFork = fork ? '改用共同祖先 ' + fork.slice(0, 8) : undefined;
+        const choice = await vscode.window.showWarningMessage('所选提交 ' + base.slice(0, 8) + ' 不在当前分支的历史中', {
+          modal: true, detail: '以它为基点时，它包含而当前分支没有的改动会以反向改动出现在 Diff 中。分支还没有 rebase 到它时，通常应使用它与当前 HEAD 的共同祖先。'
+        }, ...(useFork ? [useFork] : []), keep);
+        if (useFork && fork && choice === useFork) { base = fork; label = 'Git 图形选中提交与 HEAD 的共同祖先'; }
+        else if (choice !== keep) return;
+      }
+    }
     if (base === session.base) { void vscode.window.showInformationMessage('新基点与当前基点相同，未切换。'); return; }
-    await this.switchBase(service, base, 'Git 图形选中的提交', session);
+    await this.switchBase(service, base, label, session);
   }
   private async newFromCommit(): Promise<void> {
     if (!vscode.workspace.isTrusted) throw new Error('请先信任此工作区，再创建审阅');

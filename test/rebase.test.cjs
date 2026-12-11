@@ -356,7 +356,8 @@ function load(mock) {
 
 test('编辑器入口：点击对比起点切换基点、来源分支排前、摘要与撤销、增量视图和旧页面', async t => {
   const f = await rebased(t), calls = [], errors = [], infos = [];
-  let provider, editor, pick, input, answer, errorAnswer;
+  let provider, editor, pick, input, answer, errorAnswer, warn;
+  const warnings = [];
   const memory = () => { const map = new Map(); return { get: key => map.get(key), update: async (key, value) => { map.set(key, value); } }; };
   const mock = {
     EventEmitter: Emitter, ThemeColor: class { constructor(id) { this.id = id; } }, ThemeIcon: class { static File = {}; constructor(id) { this.id = id; } },
@@ -373,6 +374,7 @@ test('编辑器入口：点击对比起点切换基点、来源分支排前、�
       registerFileDecorationProvider: disposable, registerWebviewViewProvider: disposable, onDidChangeActiveTextEditor: disposable,
       showErrorMessage: async (text, ...actions) => { errors.push(text); return errorAnswer?.(text, actions); },
       showInformationMessage: async (text, ...actions) => { infos.push([text, actions]); return answer?.(text, actions); },
+      showWarningMessage: async (text, options, ...actions) => { warnings.push([text, options, actions]); return warn?.(actions); },
       showQuickPick: async (items, options) => pick?.(items, options), showInputBox: async options => input?.(options),
       get activeTextEditor() { return editor; }
     },
@@ -453,26 +455,64 @@ test('编辑器入口：点击对比起点切换基点、来源分支排前、�
   await commands.get('codeReview.rebaseFromCommit')(undefined, undefined);
   assert.equal(errors.length, graphErrors + 3); assert.equal(app.service.view.session.base, f.newBase, 'rejected calls change nothing');
   await commands.get('codeReview.rebaseFromCommit')(graph, { id: f.newBase }); assert.match(infos.at(-1)[0], /相同/);
-  answer = (_text, actions) => { assert.deepEqual(actions, ['撤销切换']); return undefined; };
   await commands.get('codeReview.rebaseFromCommit')(graph, { id: f.oldBase }); await app.whenIdle();
   assert.equal(app.service.view.session.id, f.session.id); assert.equal(app.service.view.session.base, f.oldBase);
   assert.equal(app.service.view.session.label, 'Git 图形选中的提交'); assert.match(infos.at(-1)[0], /^已切换基点到 \w{8}：已审/);
+  assert.deepEqual(infos.at(-1)[1], ['撤销切换']); assert.equal(warnings.length, 0, 'an ancestor of HEAD needs no confirmation');
   assert.ok(calls.some(call => call[0] === 'codeReview.files.focus'));
   answer = (_text, actions) => actions[0];
   await commands.get('codeReview.rebaseFromCommit')(graph, { id: f.newBase }); await app.whenIdle(); await new Promise(resolve => setImmediate(resolve)); await app.whenIdle();
   assert.equal(app.service.view.session.base, f.oldBase, 'undo returned to the base before this switch'); assert.match(infos.at(-1)[0], /已切回原基点/);
   answer = undefined;
+  // A branch switch in the terminal leaves the hidden tree stale; the graph entry reads the current branch's CR.
+  f.git('switch', '-qc', 'later', f.newBase);
+  const later = new ReviewService(await GitRepository.open(f.root), f.storage); await later.choose(f.oldBase, '指定提交');
+  assert.equal(app.service.view.session.id, f.session.id, 'the tree has not refreshed');
+  await commands.get('codeReview.rebaseFromCommit')(graph, { id: f.newBase }); await app.whenIdle();
+  assert.equal(app.service.view.session.id, later.view.session.id); assert.equal(app.service.view.session.base, f.newBase);
+  assert.equal((await f.service.state.active(f.session.branch)).base, f.oldBase, 'the CR of the branch left behind is unchanged');
+  f.git('switch', '-q', 'feature');
+  // A commit the branch does not contain asks first: cancel, use the common ancestor, or keep the commit.
+  f.git('switch', '-q', 'main'); await f.write('src/later.txt', 'later\n'); f.git('add', '-A'); f.git('commit', '-qm', 'more upstream');
+  const ahead = f.git('rev-parse', 'HEAD'); f.git('switch', '-q', 'feature');
+  await commands.get('codeReview.rebaseFromCommit')(graph, { id: ahead }); await app.whenIdle();
+  assert.equal(app.service.view.session.id, f.session.id); assert.equal(app.service.view.session.base, f.oldBase, 'cancel changes nothing');
+  assert.match(warnings.at(-1)[0], /不在当前分支的历史中/); assert.equal(warnings.at(-1)[1].modal, true);
+  assert.deepEqual(warnings.at(-1)[2], ['改用共同祖先 ' + f.newBase.slice(0, 8), '仍以此提交为基点']);
+  warn = actions => actions[0];
+  await commands.get('codeReview.rebaseFromCommit')(graph, { id: ahead }); await app.whenIdle();
+  assert.equal(app.service.view.session.base, f.newBase); assert.equal(app.service.view.session.label, 'Git 图形选中提交与 HEAD 的共同祖先');
+  warn = actions => actions.at(-1);
+  await commands.get('codeReview.rebaseFromCommit')(graph, { id: ahead }); await app.whenIdle();
+  assert.equal(app.service.view.session.base, ahead); assert.equal(app.service.view.session.label, 'Git 图形选中的提交');
+  assert.equal(row({ service: app.service }, 'src/later.txt').status, 'pending', 'the commit\'s own change shows reversed');
+  warn = undefined;
   // Another repository: it must be in the workspace and have a CR on its current branch; otherwise nothing changes.
   const other = await fixture(t, { 'second.txt': 'other repo\n' });
   await commands.get('codeReview.rebaseFromCommit')({ id: 'git', rootUri: mock.Uri.file(other.root) }, { id: other.base });
   assert.match(errors.at(-1), /不在当前工作区/);
   mock.workspace.workspaceFolders.push({ uri: mock.Uri.file(other.root) });
   await commands.get('codeReview.rebaseFromCommit')({ id: 'git', rootUri: { scheme: 'vscode-remote', fsPath: other.root } }, { id: other.base });
-  assert.match(errors.at(-1), /还没有 CR/); assert.equal(app.service.repo.root, f.root); assert.equal(app.service.view.session.base, f.oldBase);
+  assert.match(errors.at(-1), /还没有 CR/); assert.equal(app.service.repo.root, f.root); assert.equal(app.service.view.session.base, ahead);
+  // A rejected switch in another repository leaves that repository on view with the reason; its CR is unchanged.
   const otherService = new ReviewService(await GitRepository.open(other.root), f.storage); await otherService.choose(other.base, '指定提交');
+  const first = otherService.view.session.id;
   await other.write('second.txt', 'other repo, next\n'); other.git('commit', '-qam', 'next'); const next = other.git('rev-parse', 'HEAD');
+  await otherService.choose(next, '另一轮'); await otherService.openReview(first);
   await commands.get('codeReview.rebaseFromCommit')({ id: 'git', rootUri: mock.Uri.file(other.root) }, { id: next }); await app.whenIdle();
-  assert.equal(app.service.repo.root, other.root); assert.equal(app.service.view.session.id, otherService.view.session.id);
-  assert.equal(app.service.view.session.base, next); assert.equal(context.workspaceState.get('selectedRepository'), other.root);
+  assert.match(errors.at(-1), /已有以该提交为基点的 CR（另一轮）/);
+  assert.equal(app.service.repo.root, other.root); assert.equal(context.workspaceState.get('selectedRepository'), other.root);
+  assert.deepEqual([app.service.view.session.id, app.service.view.session.base], [first, other.base]);
   assert.equal(other.git('branch', '--show-current'), 'feature', 'Git stays read-only');
+  // Back in the first repository through a new service whose current base cannot be read: it can still move away.
+  const scan = GitRepository.prototype.scan;
+  GitRepository.prototype.scan = function (base, ...rest) {
+    if (this.root === f.root && base === ahead) return Promise.reject(new Error('本次差异超过 80 MiB，请选择更近的基点'));
+    return scan.call(this, base, ...rest);
+  };
+  try { await commands.get('codeReview.rebaseFromCommit')(graph, { id: f.newBase }); await app.whenIdle(); }
+  finally { GitRepository.prototype.scan = scan; }
+  assert.equal(app.service.repo.root, f.root); assert.equal(app.service.view.session.id, f.session.id);
+  assert.equal(app.service.view.session.base, f.newBase); assert.equal(app.service.view.error, undefined);
+  assert.match(infos.at(-1)[0], /^已切换基点到 /);
 });
