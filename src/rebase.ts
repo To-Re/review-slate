@@ -97,7 +97,8 @@ const transition = (pair: Pair): string => pair.left.mode === pair.right.mode ? 
 
 /**
  * Replays the reviewed change (base → reviewed) onto a new base, like a three-way merge.
- * Where the new base changed the same lines, the new base wins and the region counts as a conflict.
+ * Changes that overlap or touch, as git merge counts them, form one region. Where both sides changed
+ * a region differently, the new base wins there and the region counts as a conflict.
  */
 export function replay(reviewed: Pair, base: Snapshot): Replay | undefined {
   const original = textLines(reviewed.left), theirs = textLines(reviewed.right), ours = textLines(base);
@@ -106,7 +107,8 @@ export function replay(reviewed: Pair, base: Snapshot): Replay | undefined {
   if (!upstream || !change) return undefined;
   const all = [...upstream.map(hunk => ({ hunk, mine: false })), ...change.map(hunk => ({ hunk, mine: true }))]
     .sort((x, y) => x.hunk.aStart - y.hunk.aStart || Number(x.mine) - Number(y.mine));
-  const overlaps = (x: Hunk, y: Hunk): boolean => (x.aStart < y.aEnd && y.aStart < x.aEnd) || x.aStart === y.aStart;
+  // Adjacent changes conflict too: the change next to a reviewed line may alter what that line means.
+  const overlaps = (x: Hunk, y: Hunk): boolean => x.aStart <= y.aEnd && y.aStart <= x.aEnd;
   // Lines of one side's version of original[from, to), given that side's hunks inside the range.
   const version = (hunks: Hunk[], lines: string[], from: number, to: number): string[] => {
     const result: string[] = [];
@@ -137,21 +139,16 @@ export function replay(reviewed: Pair, base: Snapshot): Replay | undefined {
 }
 
 /**
- * Whether a file under a new base carries the same change that was reviewed under the old one.
- * Either the added and removed lines match hunk for hunk, ignoring line numbers and unchanged
- * context (like git patch-id), or replaying the reviewed change onto the new base reproduces the
- * current file exactly. Mode changes must match. Binary, non-UTF-8 and link content never qualify.
+ * Whether a file under a new base carries the same change that was reviewed under the old one:
+ * replaying the reviewed change onto the new base touches no line the new base changed, and
+ * reproduces the current file exactly. Line offsets are allowed; a change at another position,
+ * next to an upstream change, or in a different form is not. Mode changes must match. Binary,
+ * non-UTF-8 and link content, and comparisons beyond the work bound, never qualify.
  */
 export function sameChange(reviewed: Pair, current: Pair): boolean {
   if (transition(reviewed) !== transition(current)) return false;
-  const [oldLeft, oldRight, newLeft, newRight] = [reviewed.left, reviewed.right, current.left, current.right].map(textLines);
-  if (!oldLeft || !oldRight || !newLeft || !newRight) return false;
-  const before = diffLines(oldLeft, oldRight), after = diffLines(newLeft, newRight);
-  if (before && after && before.length === after.length && before.every((hunk, index) => {
-    const other = after[index];
-    return sameRange(oldLeft, hunk.aStart, hunk.aEnd, newLeft, other.aStart, other.aEnd) &&
-      sameRange(oldRight, hunk.bStart, hunk.bEnd, newRight, other.bStart, other.bEnd);
-  })) return true;
+  const now = textLines(current.right);
+  if (!now) return false;
   const replayed = replay(reviewed, current.left);
-  return !!replayed && !replayed.conflicts && sameLines(replayed.lines, newRight);
+  return !!replayed && !replayed.conflicts && sameLines(replayed.lines, now);
 }

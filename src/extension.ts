@@ -9,8 +9,8 @@ import { handoffText } from './handoff';
 import { HistoryNode, RepositoryReviews, ReviewHistory } from './history';
 import { decode, DefaultBase, hash, isCommit, isNotes, LegacyComparison, messageOf, Pair, Snapshot, snapshotId, snapshotText } from './model';
 import { CommentPanel, PanelMessage } from './panel';
-import { replay } from './rebase';
-import { RebaseResult, ReviewService, Selection } from './review';
+import { replay, textLines } from './rebase';
+import { RebaseRefreshError, RebaseResult, ReviewService, Selection } from './review';
 import { ReviewSettings, SettingNode } from './settings';
 import { ReviewState } from './state';
 import { filesIn, markRequest, ReviewTree, treeFilter, TreeFilter, treeFilterLabels, TreeNode } from './tree';
@@ -558,14 +558,25 @@ export class ReviewExtension implements vscode.Disposable {
   }
   private async switchBase(service: ReviewService, base: string, label: string, expected: { id: string; base: string }, undo = false): Promise<void> {
     if (service !== this.service) throw new Error('当前仓库已切换，请重新选择');
-    const result = await service.rebase(base, label, { session: expected.id, base: expected.base });
+    let result: RebaseResult;
+    try { result = await service.rebase(base, label, { session: expected.id, base: expected.base }); }
+    catch (error) {
+      if (!(error instanceof RebaseRefreshError)) throw error;
+      // The switch is saved; the tree shows the read error. Offer the way back here as well.
+      this.selected = undefined; this.anchor = undefined; this.overview = undefined;
+      this.offerUndo(service, error.message, error.previous, { id: expected.id, base: error.base }, true);
+      return;
+    }
     this.selected = undefined; this.anchor = undefined; this.overview = undefined;
     if (undo) { void vscode.window.showInformationMessage('已切回原基点 ' + base.slice(0, 8) + '。'); return; }
+    this.offerUndo(service, this.rebaseSummary(result), result.previous, { id: result.session.id, base: result.session.base });
+  }
+  private offerUndo(service: ReviewService, text: string, previous: { base: string; label: string }, now: { id: string; base: string }, failed = false): void {
     const action = '撤销切换';
-    void vscode.window.showInformationMessage(this.rebaseSummary(result), action).then(choice => {
-      if (choice !== action) return;
+    void (failed ? vscode.window.showErrorMessage('ReviewSlate：' + text, action) : vscode.window.showInformationMessage(text, action)).then(choice => {
+      if (choice !== action || this.disposed) return;
       this.navigation++;
-      void this.enqueue(() => this.switchBase(service, result.previous.base, result.previous.label, { id: result.session.id, base: result.session.base }, true));
+      void this.enqueue(() => this.switchBase(service, previous.base, previous.label, now, true));
     });
   }
   private rebaseSummary(result: RebaseResult): string {
@@ -778,21 +789,23 @@ export class ReviewExtension implements vscode.Disposable {
     const sides = (['right', 'left'] as const).filter(side => snapshotId(previous[side]) !== snapshotId(selected.pair[side]));
     if (!sides.length) { void vscode.window.showInformationMessage('上次审阅后文件没有变化'); return; }
     // After a base switch, replaying the reviewed change onto the new base leaves only what differs from it.
-    const replayed = sides.includes('left') ? replay(previous, selected.pair.left) : undefined;
+    const replayable = sides.includes('left') && [previous.left, previous.right, selected.pair.left, selected.pair.right].every(snapshot => textLines(snapshot));
     const options = [
-      ...(replayed ? [{ label: '与上次已审改动的差别', description: '把上次审过的改动放到新基点上，再与现在对比', side: 'replay' as const }] : []),
-      ...sides.map(side => ({ label: side === 'right' ? '工作区的变化' : '基点的变化', description: side === 'left' && replayed ? '新旧基点之间的改动，不属于本分支' : undefined, side }))
+      ...(replayable ? [{ label: '与上次已审改动的差别', description: '把上次审过的改动放到新基点上，再与现在对比', side: 'replay' as const }] : []),
+      ...sides.map(side => ({ label: side === 'right' ? '工作区的变化' : '基点的变化', description: side === 'left' && replayable ? '新旧基点之间的改动，不属于本分支' : undefined, side }))
     ];
     const choice = options.length === 1 ? options[0].side : (await vscode.window.showQuickPick(options, { title: '查看哪一种变化' }))?.side;
     if (!choice || !current()) return;
-    if (choice === 'replay' && replayed) {
+    if (choice === 'replay') {
+      const replayed = replay(previous, selected.pair.left);
+      if (!replayed) { void vscode.window.showInformationMessage('改动过多，无法比较与上次已审改动的差别，请查看完整 Diff。'); return; }
       const mode = selected.pair.right.mode === '000000' ? '100644' : selected.pair.right.mode;
       const left: Snapshot = { mode, data: Buffer.from(replayed.lines.join('\n')) };
-      if (replayed.conflicts) void vscode.window.showInformationMessage(replayed.conflicts + ' 处改动与新基点的改动重叠，左侧这些位置显示新基点的内容，请重点核对。');
+      if (replayed.conflicts) void vscode.window.showInformationMessage(replayed.conflicts + ' 处改动与新基点的改动重叠或相邻，左侧这些位置显示新基点的内容，请重点核对。');
       await this.showDiff(selected, { left, right: selected.pair.right }, '上次已审（放到新基点）→ 现在', false, service, current);
       return;
     }
-    if (choice !== 'replay') await this.showDiff(selected, { left: previous[choice], right: selected.pair[choice] }, '上次已审 → 现在', false, service, current);
+    await this.showDiff(selected, { left: previous[choice], right: selected.pair[choice] }, '上次已审 → 现在', false, service, current);
   }
   private async openDirectory(node?: TreeNode, current = this.navigationGuard()): Promise<void> {
     if (!current()) return;

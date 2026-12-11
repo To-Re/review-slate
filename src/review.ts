@@ -10,6 +10,12 @@ export interface Selection { key: string; draftKey: string; legacyDraftKey?: str
 export interface MarkRequest { session: string; files: { path: string; fingerprint: string; checked: boolean }[]; directory?: string }
 export interface PurgedReview { session: Session; targets: { path: string; target: 'file' | 'directory' }[] }
 /** Counts after a base switch. Inherited files are included in reviewed. */
+/** The base switch was saved, but reading the CR under the new base failed. */
+export class RebaseRefreshError extends Error {
+  constructor(readonly base: string, readonly previous: { base: string; label: string }, cause: unknown) {
+    super('已切换到新基点 ' + base.slice(0, 8) + '，但刷新失败：' + messageOf(cause));
+  }
+}
 export interface RebaseResult { session: Session; previous: { base: string; label: string }; reviewed: number; inherited: number; changed: number; pending: number; comments: number; unplaced: number }
 export class ReviewService {
   readonly state: ReviewState;
@@ -37,11 +43,12 @@ export class ReviewService {
   async refresh(): Promise<void> {
     for (;;) {
       const revision = this.viewRevision;
-      let read: { branch: ReviewBranch; session?: Session } | undefined;
+      let read: { branch: ReviewBranch; session?: Session; sessions: Session[]; purgePending?: string[] } | undefined;
       try {
         const branch = await this.repo.branch(), session = await this.state.active(branch), sessions = await this.state.sessions();
-        read = { branch, session };
+        read = { branch, session, sessions };
         const purgePending = await this.state.pendingPurges();
+        read.purgePending = purgePending;
         const notes = await this.comments.sync(session, sessions.filter(item => !purgePending.includes(item.id)), async () => {
           if ((await this.repo.branch()).key !== branch.key || JSON.stringify(await this.state.sessions()) !== JSON.stringify(sessions)) {
             throw new Error('分支或 CR 记录已改变，请刷新后继续');
@@ -82,9 +89,16 @@ export class ReviewService {
         this.viewRevision++; return;
       } catch (error) {
         if (revision !== this.viewRevision) continue;
-        // Name the CR whose read failed, so its base can still be switched (e.g. a diff over the size limit).
-        const known = read && { ...read, baseCommit: read.session?.base === this.view.baseCommit?.oid ? this.view.baseCommit : undefined };
-        this.view = { ...this.view, ...known, files: [], error: messageOf(error) };
+        const view: ReviewView = { ...this.view, files: [], error: messageOf(error) };
+        if (read?.session) {
+          // Name the CR whose read failed, so its base can still be switched (e.g. a diff over the
+          // size limit). Comments and records of another CR must not be shown as this one's.
+          if (read.session.id !== this.view.session?.id) { view.notes = { comments: [], replies: new Map(), deleted: [] }; this.records = Object.create(null); }
+          if (read.session.base !== this.view.baseCommit?.oid) view.baseCommit = undefined;
+          view.branch = read.branch; view.session = read.session; view.sessions = read.sessions;
+          if (read.purgePending) view.purgePending = read.purgePending;
+        }
+        this.view = view;
         this.viewRevision++; throw error;
       }
     }
@@ -215,6 +229,8 @@ export class ReviewService {
     const key = recordId(record) + ':' + file.fingerprint;
     let same = this.sameChanges.get(key);
     if (same === undefined) {
+      // Each comparison is bounded but synchronous; let the extension host run between files.
+      await new Promise<void>(resolve => setImmediate(resolve));
       same = sameChange({ left: await this.state.snapshot(session, record.left), right: await this.state.snapshot(session, record.right) }, file);
       if (this.sameChanges.size >= 4096) this.sameChanges.clear();
       this.sameChanges.set(key, same);
@@ -237,7 +253,7 @@ export class ReviewService {
     await this.assertCurrent(session);
     await this.state.rebase(session.id, commit, label, branch, session.base);
     try { await this.refresh(); }
-    catch (error) { throw new Error('已切换到新基点 ' + commit.slice(0, 8) + '，但刷新失败：' + messageOf(error)); }
+    catch (error) { throw new RebaseRefreshError(commit, { base: session.base, label: session.label }, error); }
     const current = this.view.session;
     if (!current || current.id !== session.id) throw new Error('CR 已改变，请刷新');
     const files = this.view.files.filter(file => !file.commentOnly && !file.error);
